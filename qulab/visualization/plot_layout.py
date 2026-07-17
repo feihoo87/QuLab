@@ -1,5 +1,7 @@
 import functools
 import operator
+import warnings
+from copy import deepcopy
 from typing import cast
 
 import matplotlib.pyplot as plt
@@ -12,16 +14,19 @@ from .rot3d import projection, rot_round
 layout_example = {
     'qubits': {
         'Q0': {
-            'pos': (0, 1)
+            'pos': (0, 0)
         },
         'Q1': {
-            'pos': (1, 0)
+            'pos': (2, 0)
         },
         'Q2': {
-            'pos': (0, -1)
+            'pos': (1, 1)
         },
         'Q3': {
-            'pos': (-1, 0)
+            'pos': (2, 0)
+        },
+        'Q4': {
+            'pos': (2, 2)
         }
     },
     'couplers': {
@@ -35,13 +40,51 @@ layout_example = {
             'qubits': ['Q2', 'Q3'],
         },
         'C3': {
-            'qubits': ['Q0', 'Q3'],
+            'qubits': ['Q2', 'Q4'],
         }
     }
 }
 
+simple_layout_example = {
+    'qubits': [0, 1, 2, 3, 4],
+    'couplers': [(0, 2), (1, 2), (2, 3), (2, 4)],
+    'feedlines': [(0, 1), (2, ), (3, 4)],
+    'positions': {
+        0: (0, 0),
+        1: (2, 0),
+        2: (1, 1),
+        3: (2, 0),
+        4: (2, 2),
+    }
+}
+
+
+def _is_simple_layout(layout):
+    return 'positions' in layout and 'feedlines' in layout and 'qubits' in layout and 'couplers' in layout and (
+        len(layout['qubits']) == 0 or isinstance(layout['qubits'][0], int)
+    ) and (len(layout['couplers']) == 0
+           or isinstance(layout['couplers'][0], tuple)) and (
+               len(layout['feedlines']) == 0
+               or isinstance(layout['feedlines'][0], tuple))
+
 
 def complete_layout(layout):
+    if _is_simple_layout(layout):
+        layout = {
+            'qubits': {
+                f"Q{i}": {
+                    "pos": v
+                }
+                for i, v in layout['positions'].items()
+            },
+            'couplers': {
+                f"C{i}": {
+                    "qubits": [f"Q{q1}", f"Q{q2}"]
+                }
+                for i, (q1, q2) in enumerate(layout['couplers'])
+            }
+        }
+    layout = deepcopy(layout)
     for c in layout['couplers']:
         qubits = layout['couplers'][c]['qubits']
         for q in qubits:
@@ -383,8 +426,8 @@ def sorted_by_distance(layout, camera, rotation):
 
 def draw(layout,
          ax=None,
-         qubit_cbar=True,
-         coupler_cbar=True,
+         qubit_cbar=None,
+         coupler_cbar=None,
          origin='upper',
          camera=None,
          rotation=None):
@@ -408,10 +451,6 @@ def draw(layout,
         }
     ax: matplotlib.axes.Axes
         The axes on which to draw the layout. If None, the current axes will be used.
-    qubit_cbar: bool
-        Whether to draw a colorbar for the qubits.
-    coupler_cbar: bool
-        Whether to draw a colorbar for the couplers.
     origin: str
         The origin of the layout. If 'upper', the y-coordinates will be inverted.
     camera: tuple
@@ -425,6 +464,14 @@ def draw(layout,
         }
         If None, no rotation will be applied.
     """
+    if qubit_cbar is not None:
+        warnings.warn(
+            'qubit_cbar is deprecated and will be removed in future versions. '
+            'Use layout["__colorbar__"]["qubit"]["hide"] instead.')
+    if coupler_cbar is not None:
+        warnings.warn(
+            'coupler_cbar is deprecated and will be removed in future versions. '
+            'Use layout["__colorbar__"]["coupler"]["hide"] instead.')
     if ax is None:
         ax = plt.gca()
 
@@ -468,7 +515,8 @@ def draw(layout,
     ax.axis('equal')
     ax.set_axis_off()
 
-    if qubit_cbar and layout['__colorbar__']['qubit']['norm'] is not None:
+    if layout['__colorbar__']['qubit']['norm'] is not None and not layout[
+            '__colorbar__']['qubit']['hide']:
         cbar = plt.colorbar(cm.ScalarMappable(
             norm=layout['__colorbar__']['qubit']['norm'],
             cmap=layout['__colorbar__']['qubit']['cmap']),
@@ -478,7 +526,8 @@ def draw(layout,
                             pad=0.01,
                             shrink=0.5)
         cbar.set_label(layout['__colorbar__']['qubit']['label'])
-    if coupler_cbar and layout['__colorbar__']['coupler']['norm'] is not None:
+    if layout['__colorbar__']['coupler']['norm'] is not None and not layout[
+            '__colorbar__']['coupler']['hide']:
         cbar = plt.colorbar(cm.ScalarMappable(
             norm=layout['__colorbar__']['coupler']['norm'],
             cmap=layout['__colorbar__']['coupler']['cmap']),
@@ -520,15 +569,74 @@ def fill_layout(layout,
                 qubit_vmax=None,
                 qubit_vmin=None,
                 qubit_norm=None,
+                qubit_colorbar_label='',
                 coupler_cmap='binary',
                 coupler_vmax=None,
                 coupler_vmin=None,
                 coupler_norm=None,
+                coupler_colorbar_label='',
                 bounder_color='k',
-                lw=0.5):
+                lw=0.1,
+                empty_lw=0.5):
+    """
+    Fill a layout with parameters.
 
-    qubit_cmap = plt.get_cmap(qubit_cmap)
-    coupler_cmap = plt.get_cmap(coupler_cmap)
+    Parameters
+    ----------
+    layout: dict
+        The layout to fill.
+    params: dict
+        The parameters to fill the layout with.
+    qubit_size: float
+        The size of the qubits.
+    coupler_size: float
+        The size of the couplers.
+    qubit_fontsize: int
+        The font size of the qubits.
+    coupler_fontsize: int
+        The font size of the couplers.
+    qubit_color: str
+        The color of the qubits.
+    coupler_color: str
+        The color of the couplers.
+    qubit_cmap: str
+        The colormap of the qubits.
+    coupler_cmap: str
+        The colormap of the couplers.
+    qubit_vmax: float
+        The maximum value of the qubits.
+    qubit_vmin: float
+        The minimum value of the qubits.
+    qubit_norm: Normalize
+        The normalization of the qubits.
+    coupler_vmax: float
+        The maximum value of the couplers.
+    coupler_vmin: float
+        The minimum value of the couplers.
+    coupler_norm: Normalize
+        The normalization of the couplers.
+    coupler_colorbar_label: str
+        The label of the coupler colorbar.
+    bounder_color: str
+        The color of the bounders.
+    lw: float
+        The line width of the bounders.
+    empty_lw: float
+        The line width of the empty qubits and couplers.
+    """
+    layout = complete_layout(layout)
+    if qubit_cmap:
+        qubit_cmap = plt.get_cmap(qubit_cmap)
+        hide_qubit_colorbar = False
+    else:
+        qubit_cmap = plt.get_cmap('hot')
+        hide_qubit_colorbar = True
+    if coupler_cmap:
+        coupler_cmap = plt.get_cmap(coupler_cmap)
+        hide_coupler_colorbar = False
+    else:
+        coupler_cmap = plt.get_cmap('binary')
+        hide_coupler_colorbar = True
 
     if qubit_norm is None:
         qubit_norm = cast(
@@ -548,12 +656,14 @@ def fill_layout(layout,
         'coupler': {
             'cmap': coupler_cmap,
             'norm': coupler_norm,
-            'label': ''
+            'label': coupler_colorbar_label,
+            'hide': hide_coupler_colorbar
         },
         'qubit': {
             'cmap': qubit_cmap,
             'norm': qubit_norm,
-            'label': ''
+            'label': qubit_colorbar_label,
+            'hide': hide_qubit_colorbar
         }
     }
 
@@ -561,7 +671,7 @@ def fill_layout(layout,
         layout['qubits'][qubit]['radius'] = qubit_size
         layout['qubits'][qubit]['fontsize'] = qubit_fontsize
         if qubit in params:
-            layout['qubits'][qubit]['lw'] = 0
+            layout['qubits'][qubit]['lw'] = lw
             if not isinstance(params[qubit], dict):
                 params[qubit] = {'value': params[qubit]}
             if 'color' in params[qubit]:
@@ -573,7 +683,7 @@ def fill_layout(layout,
             else:
                 layout['qubits'][qubit]['color'] = qubit_color
                 if qubit_color is None:
-                    layout['qubits'][qubit]['lw'] = lw
+                    layout['qubits'][qubit]['lw'] = empty_lw
             layout['qubits'][qubit]['radius'] = params[qubit].get(
                 'radius', qubit_size)
             layout['qubits'][qubit]['fontsize'] = params[qubit].get(
@@ -584,9 +694,9 @@ def fill_layout(layout,
         else:
             layout['qubits'][qubit]['color'] = qubit_color
             if qubit_color is None:
-                layout['qubits'][qubit]['lw'] = lw
+                layout['qubits'][qubit]['lw'] = empty_lw
             else:
-                layout['qubits'][qubit]['lw'] = 0
+                layout['qubits'][qubit]['lw'] = lw
             layout['qubits'][qubit]['bounder_color'] = bounder_color
 
     for coupler in layout['couplers']:
@@ -594,7 +704,7 @@ def fill_layout(layout,
         layout['couplers'][coupler]['fontsize'] = coupler_fontsize
         layout['couplers'][coupler]['bounder_color'] = bounder_color
         if coupler in params:
-            layout['couplers'][coupler]['lw'] = 0
+            layout['couplers'][coupler]['lw'] = lw
             if not isinstance(params[coupler], dict):
                 params[coupler] = {'value': params[coupler]}
             if 'color' in params[coupler]:
@@ -606,7 +716,7 @@ def fill_layout(layout,
             else:
                 layout['couplers'][coupler]['color'] = coupler_color
                 if coupler_color is None:
-                    layout['couplers'][coupler]['lw'] = lw
+                    layout['couplers'][coupler]['lw'] = empty_lw
             layout['couplers'][coupler]['width'] = params[coupler].get(
                 'width', coupler_size)
             layout['couplers'][coupler]['fontsize'] = params[coupler].get(
@@ -618,9 +728,9 @@ def fill_layout(layout,
         else:
             layout['couplers'][coupler]['color'] = coupler_color
             if coupler_color is None:
-                layout['couplers'][coupler]['lw'] = lw
+                layout['couplers'][coupler]['lw'] = empty_lw
             else:
-                layout['couplers'][coupler]['lw'] = 0
+                layout['couplers'][coupler]['lw'] = lw
             layout['couplers'][coupler]['bounder_color'] = bounder_color
 
     return layout
