@@ -15,6 +15,7 @@ Welcome to QuLab's documentation!
    auto/cli
    auto/design
    visualization/index
+   fit/index
 
 
 

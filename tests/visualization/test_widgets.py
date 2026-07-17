@@ -292,9 +292,10 @@ class TestFitterWithInitialPoints:
         fit_result = picker.namespace.get('fit_result')
         assert fit_result is not None
         # 线性拟合 y = x + 1，参数应接近 (1, 1)
-        params = fit_result['params']
-        assert abs(params[0] - 1.0) < 0.1
-        assert abs(params[1] - 1.0) < 0.1
+        from qulab.fit import FitResult
+        assert isinstance(fit_result, FitResult)
+        assert abs(fit_result.params['p0'].value - 1.0) < 0.1
+        assert abs(fit_result.params['p1'].value - 1.0) < 0.1
 
     def test_set_fitter_no_fit_if_insufficient_points(self, fig_ax):
         """测试点数不足时不触发拟合。"""
