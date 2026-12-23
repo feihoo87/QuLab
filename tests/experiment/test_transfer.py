@@ -1,6 +1,5 @@
 """Round trips across disconnected archives and negative import cases."""
 
-import hashlib
 import json
 from dataclasses import replace
 
@@ -142,17 +141,16 @@ def test_checked_manifest_and_reference(tmp_path):
     root = lab.run(exp, retries=1).export(tmp_path / "bundle")
     dest = Archive(tmp_path / "b")
     path = root / "manifest.json"
-    doc = json.loads(path.read_text())
+    doc = json.loads(path.read_bytes())
     doc["dimensions"]["row"] = 999
-    path.write_text(json.dumps(doc))
+    path.write_bytes(json.dumps(doc).encode("utf-8"))
     with pytest.raises(ValueError, match="checksum"):
         dest.import_run(root)
-    (root / "manifest.sha256").write_text(hashlib.sha256(path.read_bytes()).hexdigest() + "\n")
+    exchange.write_json(root, "manifest", doc)
     with pytest.raises(ValueError, match="disagree"):
         dest.import_run(root)
     doc["artifacts"]["plan"]["sha256"] = "../escape"
-    path.write_text(json.dumps(doc))
-    (root / "manifest.sha256").write_text(hashlib.sha256(path.read_bytes()).hexdigest() + "\n")
+    exchange.write_json(root, "manifest", doc)
     with pytest.raises(ValueError, match="Unsafe"):
         dest.import_run(root)
     assert dest.count() == 0
