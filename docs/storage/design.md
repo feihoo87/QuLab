@@ -2,11 +2,8 @@
 
 ## 概述
 
-`qulab.storage` 是 QuLab 的统一存储系统，整合了原有的分散存储功能：
-
-- `qulab.executor.storage` - 工作流执行报告存储
-- `qulab.scan.record` - 扫描数据存储
-- `qulab.storage` - 已有基础架构
+`qulab.storage` 统一管理数据集、文档和附件。实验运行通过 `Archive` 归档。
+远程客户端和服务端通过 `qulab.storage._zmq` 管理连接和证书。
 
 ## 设计目标
 
@@ -179,6 +176,7 @@ class Dataset:
     def get_array(self, key: str) -> Array: ...
     def create_array(self, key: str, inner_shape: tuple) -> Array: ...
     def append(self, position: tuple, data: dict) -> None: ...
+    def append_many(self, rows, *, batch_size=512, max_bytes=16777216) -> int: ...
     def flush(self) -> None: ...
 
     # 配置访问（延迟加载）
@@ -220,7 +218,8 @@ class Array:
     def append(self, pos: tuple, value: Any, dims: Optional[tuple] = None): ...
     def flush(self) -> None: ...
     def iter(self) -> Iterator[Tuple[Tuple, Any]]: ...
-    def toarray(self) -> np.ndarray: ...
+    def at(self, position: tuple): ...
+    def toarray(self, *, masked: bool = False) -> np.ndarray: ...
     def __getitem__(self, slice_tuple): ...
 ```
 
@@ -275,7 +274,8 @@ CREATE TABLE scripts (
 
 ```sql
 CREATE TABLE attachments (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thumbnail_hash VARCHAR(40),
     name VARCHAR NOT NULL,              -- 原始文件名
     mime_type VARCHAR NOT NULL,         -- MIME 类型
     chunk_hash VARCHAR(40) INDEX,       -- SHA1 哈希 (内容寻址)
@@ -357,6 +357,9 @@ CREATE TABLE datasets (
     id INTEGER PRIMARY KEY,
     name VARCHAR INDEX,
     description JSON,
+    owner_run VARCHAR UNIQUE,
+    machine VARCHAR INDEX,
+    sample VARCHAR INDEX,
     config_id INTEGER REFERENCES configs(id),  -- 关联的配置
     script_id INTEGER REFERENCES scripts(id),  -- 关联的采集代码
     content_hash VARCHAR(40) INDEX,  -- SHA1 hash (long text content)
@@ -378,8 +381,24 @@ CREATE TABLE arrays (
     lu JSON,  -- 左下边界
     rd JSON,  -- 右上边界
     pattern JSON,       -- 数组生成模式（linspace/logspace/arange/full）
-    storage_type VARCHAR DEFAULT 'data'  -- 'pattern' 或 'data'
+    storage_type VARCHAR DEFAULT 'data'
 );
+CREATE INDEX ix_array_dataset_name ON arrays(dataset_id, name);
+CREATE TABLE array_records (
+    array_id INTEGER NOT NULL REFERENCES arrays(id),
+    stop BIGINT NOT NULL,
+    length BIGINT NOT NULL,
+    checksum BIGINT NOT NULL,
+    position VARCHAR,  -- 扫描位置的前缀
+    first_idx BIGINT NOT NULL,
+    span INTEGER NOT NULL,
+    layout VARCHAR NOT NULL,
+    checks BLOB NOT NULL,
+    codec VARCHAR NOT NULL DEFAULT 'none',
+    raw_length BIGINT,
+    PRIMARY KEY (array_id, stop)
+);
+CREATE INDEX ix_array_position ON array_records(array_id, position, first_idx, stop);
 ```
 
 **更新说明：**
@@ -388,9 +407,7 @@ CREATE TABLE arrays (
 - 新增 `config_id` 字段，关联 Config 模型，用于存储实验配置参数
 - 新增 `script_id` 字段，关联 Script 模型，用于存储数据采集代码
 - 新增 `pattern` 字段，存储数组生成模式的 JSON 参数（如 linspace 的 start/stop/num）
-- 新增 `storage_type` 字段，标记存储类型（'pattern' 或 'data'）
-  - `'pattern'`: 模式存储，仅存储生成参数，适合 linspace/logspace 等规则数组
-  - `'data'`: 完整数据存储，适合随机数据等无法简单生成的数组
+- `storage_type` 取值包括 `pattern`（生成式坐标）、`data`（原有数据流或独立数组）、`fixed`（其他独立标量）、`numeric`（独立数值数组）和 `indexed`（分块扫描流）。
 - 模式存储可大幅减少存储空间（如 1M 点的 linspace 仅需存储 3 个参数）
 - 新增复合索引 `ix_datasets_name_ctime`，与 Document 保持一致，优化查询性能
 - 查询默认按 `ctime DESC` 排序，返回最新的数据集优先
@@ -407,7 +424,7 @@ Array 支持两种存储模式：
 **2. 独立数组模式 (set_array)**
 - 使用 `set_array()` 方法存储
 - 适用于坐标轴、偏置点表等位置无关的数组
-- 自动检测 linspace/logspace/arange/full 模式，仅存储参数
+- 对 linspace/logspace/arange/full 候选模式逐字节验证重建结果，一致时只存参数
 
 ```python
 # 位置相关模式 - 扫描数据
@@ -554,18 +571,14 @@ host = 127.0.0.1
 port = 6789
 ```
 
-## 与旧版本兼容
+## 旧存储接口的退役范围
 
-新存储系统不保证与现有 API 完全向后兼容。原有模块保持不变：
+新代码使用 `qulab.storage.Document` 保存报告，使用 `qulab.storage.Dataset` 保存测量数据。
+实验运行通过 `Archive` 归档。详见[核心模块重构提案](../architecture.rst)。
 
-- `qulab.executor.storage` - 继续使用
-- `qulab.scan.record` - 继续使用
-- `qulab.storage` - 新统一存储
-
-迁移路径：
-1. 逐步将新代码迁移到 `qulab.storage`
-2. 使用新的 Document/Dataset API
-3. 旧模块在未来版本中逐步弃用
+- `qulab.executor.storage` 随旧执行器退役。无需为废弃工作流迁移报告或维护旧索引。
+- `qulab.scan.record` 及其查询服务已删除。旧记录号不会映射到新数据集 ID。
+- 统一存储自身的版本升级、校验、备份和恢复继续保留。
 
 ## 性能考虑
 
@@ -579,19 +592,33 @@ port = 6789
 
 WAL 模式在存储初始化时自动启用，无需额外配置。
 
-### 写入优化
+### 扫描写入与可见性
 
-- Array 使用内存缓冲区 (BUFFER_SIZE=1000)
-- 批量写入减少磁盘 I/O
-- 内容寻址自动去重
+每个字段一个文件，SQLite 的 `array_records` 给出块的文件范围、末轴起点、点数及数据描述。布尔、整数、浮点和复数数组按 C 序写入，保留 dtype 和字节序。数值样本仅含原始元素、可选的位掩码和贡献计数。全有效掩码省略，常量计数只写一次。无法表示成普通数值样本的 Python 对象继续使用单点 dill 编码。
+
+同一批内只合并末轴正向相邻且布局一致的点。换行、跳点、重复位置、类型或掩码布局变化会产生新块。普通块最多 1,024 点且不超过 1 MiB。单个样本超过 1 MiB 时独占一块，按 1 MiB 分页校验。索引及样本均有 CRC32。独立数值数组优先验证生成式坐标，其余按连续页保存。
+
+1. `Dataset.append` 使用单点批次，`append_many` 默认每 512 点或累计 16 MiB 提交一次。独立创建的 `Array` 仍使用原有内存缓冲区。
+2. 在数据库事务中先更新父数据集的修改时间，核对创建时间，串行化同一库内的 SQLite 写入。按字段读取已提交的边界，检查整批的位置维数及样本形状。扫描维数独立于单点样本维数。为兼容早期调用，预声明的 `(1,)` 可以接收标量，第一条实际记录确定后续样本形状。
+3. 向文件末尾追加，逐文件执行 flush 和 fsync，再把每条记录的扫描位置、结束偏移量、字节数和 CRC32 与数组边界一同提交。仅在提交成功后刷新当前写入者的缓存。
+4. 文件系统与 SQLite 没有跨介质原子事务。写入中断可能留下未引用文件、尾部字节或间隙。读取只依赖已提交的字节范围，后续写入从物理文件尾继续。检查工具报告已知文件中的异常，不自动截断或清理。对掉电、文件系统损坏等故障仍需要备份。
+
+删除普通数据集先完成数据库事务并扣减共享配置和脚本的引用计数，随后删除私有数组文件。被其他对象引用的内容块会保留。
+
+### 实验与普通数据集共用存储
+
+`Archive(LocalStorage(root))` 在同一个 `storage.db` 中维护运行日志、计划、尝试、检索目录和结果索引。创建 Run 时分配唯一的原生 Dataset，`datasets.owner_run` 记录其归属。实验字段以逻辑 step 为一维扫描位置，样本内维度由实验计划解释。实验的 `fields` 表按尝试定位同一份数据的 `(array_id, stop)` 和类型，不再另存测量值。
+
+在执行前独立提交尝试记录。后续发布在同一条 SQLite 连接和同一事务中完成数组索引、字段引用和尝试状态更新。归档封存时只合并位置及物理字节都连续的索引，并更新字段引用，不重写文件。已打开的数组按其原有字节上界裁剪合并后的块。整批导入也走同一个写入器，所有成员共用提交边界。
+
+实验的结果字段由归档层管理。原生 Dataset 可以查询及读取，直接追加、替换数组或删除会被拒绝。普通 Dataset 仍然可以独立创建、追加和删除。`owner_run` 只连接 Run ID。采集机台 `machine` 与样品 `sample` 各有独立索引，可跨 Run 检索。
 
 ### 读取优化
 
-- 数据库索引支持快速查询
-- 复合索引 `ix_documents_name_ctime` 和 `ix_datasets_name_ctime` 优化"查找最新"查询
-- 惰性加载数组数据
-- 惰性加载文档数据 (`Document.data`)
-- 支持切片操作避免全量加载
+- 每个已索引数组句柄记录可见的最大结束偏移。其他写入者提交后，重新打开数据集取得更新的快照。
+- `at(position)` 用 `(array_id, position, first_idx, stop)` 查找该位置最后一条已提交记录，只读这一段并校验 CRC32。迭代按文件顺序检查每条记录，保留重复点。
+- 扫描流的普通切片会先构造完整网格。独立数值数组的首轴整数和步长为 1 的首轴切片仅读取相交页。稀疏扫描可按块迭代，或使用 `toarray(masked=True)` 区分空洞和零。
+- 查询文档与数据集引用时只投影 ID 和名称，按创建时间和 ID 降序稳定分页。加载文档、数据集和附件时可用 `track_access=False` 省去访问时间写入。访问时间的变化不会改变修改时间。
 
 ### 查询优化
 
@@ -635,9 +662,9 @@ LIMIT 1;
 
 ## 安全考虑
 
-1. **数据完整性** - SHA1 哈希验证
-2. **访问控制** - 通过文件系统权限
-3. **远程安全** - ZMQ CURVE 加密支持
+- 内容块沿用原有 SHA1 内容键，先写入临时文件再发布。读取及命中去重时验证文件内容。哈希和 CRC32 用于检测字节损坏，无法证明数据来源。
+- 本地文档和非数值对象仍然使用 pickle 或 dill，远程传输也会反序列化 Python 对象。仅打开可信来源的库，远程接口只对可信客户端和服务端开放。
+- `verify_storage(path, full=True)` 在默认 SQLite 布局下只读检查数据库、引用、内容块和索引记录，无需反序列化测量对象。操作示例见[使用文档](usage.md)。
 
 ## 内容渲染
 
@@ -678,13 +705,11 @@ url = renderer.get_attachment_url(123, format="data")
 - `get_attachment_url(format="path")`: 获取文件系统路径
 - `get_attachment_url(format="link")`: 获取 HTTP 链接（需配置 base_url）
 
-## 未来扩展
+## 本地库维护
 
-1. **附件引用计数** - 当附件不被任何 Dataset/Document 引用时自动清理
-2. **缩略图生成** - 图片附件自动生成缩略图
-3. **附件搜索** - 按文件名、类型、元数据搜索附件
-4. **分布式存储** - 支持多节点存储集群
-5. **缓存层** - Redis/Memcached 缓存支持
-6. **压缩算法** - 支持多种压缩算法 (lz4, zstd)
-7. **数据迁移** - 自动数据迁移工具
-8. **备份恢复** - 增量备份支持
+- SQLite 的 `attachment_links` 视图对显式关联和正文引用取并集。最后一个所有者移除时，事务同时删除附件记录、把原件和预览键加入待回收表。提交后或下次可写打开时，在写锁内再次检查所有内容引用，随后回收无引用的块。上传后尚未绑定的附件由调用方保留，取消上传可显式删除。
+- 数值块在 `array_records` 存储物理范围、编码与原始长度。压缩块按 1 MiB 分页，记录每页物理大小和 CRC。读取按需解码，校验范围描述和所读页面。大数组转码按页进行。原有非数值对象的序列化保持不变。
+- `PRAGMA user_version` 管理 SQLite 版本。统一库的附加元数据在首次写入模式打开时补齐。跨布局迁移、数值转码和恢复使用独立临时目录，校验通过才发布。未来版本会拒绝降级写入。
+- 备份用 SQLite 快照捕获已提交的 WAL 内容，按索引中的物理上界复制数组。数据库按 64 KiB、数据文件按最多 4 MiB 分段，追加时优先复用旧分段边界。仓库按编码和原始内容 SHA-256 寻址。每次最后发布完整文件清单，恢复无需逐级重放差异。增量节省写入量和容量，当前每次仍扫描源库。
+
+参见[操作指南](usage.md)和[多节点存储评估](distributed.md)。集群方案仅供评审。附件元数据的复杂查询和共享缓存仍待评估。

@@ -608,10 +608,16 @@ The resonator frequency is 5.001 GHz.
 
         # Attachment should still exist (referenced by doc2)
         att = local_storage.get_attachment(att_ref.id)
-        assert att.name == "shared.txt"
+        assert isinstance(att, Attachment)
+        assert att.name == "shared.txt" and att.ref_count == 1
+
+        # Removing the last document now reclaims the attachment.
+        assert doc_ref2.delete()
+        with pytest.raises(KeyError):
+            local_storage.get_attachment(att_ref.id)
 
     def test_dataset_ref_delete_with_attachments(self, local_storage: LocalStorage):
-        """Test that deleting dataset doesn't delete attachment."""
+        """The last dataset reference owns its attachment."""
         att_ref = local_storage.create_attachment_from_bytes(
             b"data", name="data.txt", mime_type="text/plain"
         )
@@ -623,9 +629,8 @@ The resonator frequency is 5.001 GHz.
         # Delete dataset
         ds_ref.delete()
 
-        # Attachment should still exist
-        att = local_storage.get_attachment(att_ref.id)
-        assert att.name == "data.txt"
+        with pytest.raises(KeyError):
+            local_storage.get_attachment(att_ref.id)
 
     def test_attachment_delete_not_allowed_when_referenced(self, local_storage: LocalStorage):
         """Test that attachment cannot be deleted when still referenced."""

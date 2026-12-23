@@ -1,14 +1,16 @@
 """Array class - multidimensional array storage for scan data."""
 
-import sys
+import os
 import uuid
 from pathlib import Path
 from threading import Lock
-from types import EllipsisType
 from typing import TYPE_CHECKING, Any, Iterator, List, Optional, Tuple, Union
 
 import dill
 import numpy as np
+
+from . import _records
+from .chunk import StorageIntegrityError
 
 if TYPE_CHECKING:
     from .local import LocalStorage
@@ -40,7 +42,10 @@ class Array:
 
         self._list: List[Tuple[Tuple, Any]] = []
         self._lock = Lock()
-        self._slice: Optional[Tuple] = None
+        self._legacy_limit = None
+        self._owner = None
+        self.record_index = None
+        self._has_samples = False
 
         # Bounds
         self.lu: tuple = ()
@@ -61,6 +66,8 @@ class Array:
 
     def __getstate__(self) -> dict:
         """Serialize for pickle."""
+        if self.record_index is not None:
+            raise TypeError("Indexed arrays require a live store. Serialize values or dataset ID.")
         self.flush()
         return {
             "file": str(self.file) if self.file else None,
@@ -68,6 +75,7 @@ class Array:
             "rd": self.rd,
             "inner_shape": self.inner_shape,
             "pattern": self._pattern,
+            "legacy_limit": self._legacy_limit,
             "storage_type": self._storage_type,
         }
 
@@ -79,7 +87,10 @@ class Array:
         self.rd = state["rd"]
         self.inner_shape = state["inner_shape"]
         self._list = []
-        self._slice = None
+        self._legacy_limit = state.get("legacy_limit")
+        self._owner = None
+        self.record_index = None
+        self._has_samples = bool(self.lu)
         self._lock = Lock()
         self.storage = None  # Will be set by parent Dataset
         self.dataset_id = None
@@ -129,6 +140,7 @@ class Array:
         Returns:
             New Array instance
         """
+        storage.require_write()
         # Generate storage path using UUID sharding
         s = uuid.uuid4().hex
         path = Path(s[:2]) / s[2:4] / s[4:6] / s[6:]
@@ -176,26 +188,50 @@ class Array:
         instance.lu = tuple(lu) if lu else ()
         instance.rd = tuple(rd) if rd else ()
         instance.inner_shape = tuple(inner_shape) if inner_shape else ()
+        instance._has_samples = bool(instance.lu)
         instance._pattern = pattern
         instance._storage_type = storage_type
         return instance
 
+    def bind(self, owner, uid, end):
+        """Route dataset-owned writes through the transaction managing all fields."""
+        self._owner = owner
+        if self._storage_type in ("indexed", "numeric"):
+            self.record_index = (uid, end or 0)
+        elif self._storage_type == "data" and self.lu:
+            # A later writer can upgrade this stream and leave an unpublished tail.
+            self._legacy_limit = self.file.stat().st_size
+            if not self._legacy_limit:
+                raise StorageIntegrityError(f"Empty legacy array {self.name}")
+
+    def publish(self, uid, bounds):
+        """Refresh a handle only after the database transaction committed."""
+        self.lu = bounds.lower
+        self.rd = bounds.upper
+        self.inner_shape = bounds.inner
+        self._storage_type = "indexed"
+        self.record_index = (uid, bounds.size)
+
     def flush(self):
-        """Flush memory buffer to disk."""
-        if not self._list:
-            return
-
+        """Flush a standalone buffer, retaining it if serialization or I/O fails."""
         with self._lock:
-            buffer, self._list = self._list, []
-
-        if self._file:
-            with self._lock:
-                with open(self._file, "ab") as f:
-                    for item in buffer:
-                        dill.dump(item, f)
+            if not self._list or not self._file:
+                return
+            with self._file.open("ab") as stream:
+                start = stream.tell()
+                try:
+                    for item in self._list:
+                        dill.dump(item, stream)
+                    stream.flush()
+                except BaseException:
+                    stream.truncate(start)
+                    raise
+            self._list.clear()
 
     def delete(self):
-        """Delete the array file."""
+        """Delete a standalone array file. Bound arrays share a metadata transaction."""
+        if self._owner is not None:
+            raise ValueError("Cannot unlink a dataset-owned array")
         self.flush()
         if self._file and self._file.exists():
             self._file.unlink()
@@ -214,68 +250,70 @@ class Array:
                 return
             pos = tuple(pos[i] for i in dims)
 
-        # Update bounds
-        if not self.lu:
-            self.lu = pos
-            self.rd = tuple(p + 1 for p in pos)
-        else:
-            self.lu = tuple(min(i, j) for i, j in zip(pos, self.lu))
-            self.rd = tuple(max(i + 1, j) for i, j in zip(pos, self.rd))
-
-        # Track inner shape
-        if hasattr(value, "shape"):
-            if not self.inner_shape:
-                self.inner_shape = value.shape
-            elif self.inner_shape != value.shape:
-                self.inner_shape = ()
-
+        if self._owner is not None:
+            self._owner.append(pos, {self.name: value})
+            return
         with self._lock:
+            if not self._has_samples:
+                self.lu = tuple(pos)
+                self.rd = tuple(p + 1 for p in pos)
+                self._has_samples = True
+            else:
+                if len(pos) != len(self.lu):
+                    raise ValueError("Position rank changed")
+                self.lu = tuple(map(min, pos, self.lu))
+                self.rd = tuple(max(i + 1, j) for i, j in zip(pos, self.rd))
+            if hasattr(value, "shape"):
+                self.inner_shape = value.shape if self.inner_shape in ((), value.shape) else ()
             self._list.append((pos, value))
-
-        if len(self._list) >= self.BUFFER_SIZE:
+            full = len(self._list) >= self.BUFFER_SIZE
+        if full:
             self.flush()
 
-    def _iter_file(self) -> Iterator[Tuple[Tuple, Any]]:
-        """Iterate over file-stored items."""
-        if self._file and self._file.exists():
-            with self._lock:
-                with open(self._file, "rb") as f:
-                    while True:
-                        try:
-                            pos, value = dill.load(f)
-                            yield pos, value
-                        except EOFError:
-                            break
+    def at(self, position: tuple):
+        """Read an absolute scan position. Repeats select the latest committed sample."""
+        if self.record_index is not None and self._storage_type != "numeric":
+            return _records.at(self, position)
+        found = False
+        result = None
+        for pos, value in self.iter():
+            if pos == tuple(position):
+                result = value
+                found = True
+        if not found:
+            raise KeyError(position)
+        return result
+
+    def iter_blocks(self):
+        """Yield (absolute start, samples) for contiguous last-axis runs in arrival order."""
+        if self.record_index is None or self._storage_type == "numeric":
+            for pos, value in self.iter():
+                yield pos, [value]
+            return
+        yield from _records.iter_blocks(self)
 
     def iter(self) -> Iterator[Tuple[Tuple, Any]]:
-        """Iterate over all items (file + memory buffer)."""
-        self.flush()
-
-        for pos, value in self._iter_file():
-            if self._slice:
-                # Apply slice filtering
-                if all(self._index_in_slice(s, i) for s, i in zip(self._slice, pos)):
-                    if self.inner_shape:
-                        # Convert to numpy array for multi-dimensional slicing
-                        arr = np.asarray(value)
-                        yield pos, arr[self._slice[len(pos) :]]
-                    else:
-                        yield pos, value
-            else:
-                yield pos, value
-
-        # Also yield from memory buffer
-        for pos, value in self._list:
-            if self._slice:
-                if all(self._index_in_slice(s, i) for s, i in zip(self._slice, pos)):
-                    if self.inner_shape:
-                        # Convert to numpy array for multi-dimensional slicing
-                        arr = np.asarray(value)
-                        yield pos, arr[self._slice[len(pos) :]]
-                    else:
-                        yield pos, value
-            else:
-                yield pos, value
+        """Iterate a stable prefix without holding a lock across a yield."""
+        if self._storage_type == "numeric":
+            yield (), _records.fixed(self)
+            return
+        if self.record_index is not None:
+            yield from _records.iter_records(self)
+            return
+        with self._lock:
+            path = self._file
+            end = self._legacy_limit
+            if end is None:
+                end = path.stat().st_size if path and path.exists() else 0
+            pending = tuple(self._list)
+        if end:
+            with path.open("rb") as stream:
+                while stream.tell() < end:
+                    try:
+                        yield dill.load(stream)
+                    except EOFError as exc:
+                        raise StorageIntegrityError("Truncated array stream") from exc
+        yield from pending
 
     def value(self) -> List:
         """Return all values as a list."""
@@ -305,16 +343,18 @@ class Array:
             pattern: Optional generation pattern. If provided, only pattern
                     is stored and data is generated on demand.
         """
+        if self._owner is not None:
+            raise ValueError("Cannot overwrite a dataset-owned array")
         data = np.asarray(data)
         self.inner_shape = data.shape
-        self._storage_type = "pattern" if pattern else "data"
+        self._storage_type = "pattern" if pattern else ("data" if data.ndim else "fixed")
         self._pattern = pattern
         self._cached_array = None
 
         if pattern:
             # Pattern-based storage: don't store data in file
             # Just cache it for now
-            self._cached_array = data
+            self._cached_array = data.copy()
             self.lu = ()
             self.rd = ()
         else:
@@ -325,9 +365,66 @@ class Array:
             with self._lock:
                 with open(self.file, "wb") as f:
                     dill.dump(((), data), f)
+                    f.flush()
+                    os.fsync(f.fileno())
 
-    def toarray(self) -> np.ndarray:
-        """Convert to numpy array (dense representation)."""
+    def toarray(self, *, masked: bool = False) -> np.ndarray:
+        """Build a dense grid, optionally masking holes independently of the dtype."""
+        if self._storage_type == "numeric":
+            data = _records.fixed(self)
+            return np.ma.array(data, mask=False) if masked else data
+        if self._storage_type in ("pattern", "fixed") or (
+                self._storage_type == "data" and not self.lu and self.inner_shape):
+            data = self._independent()
+            return np.ma.array(data, mask=False) if masked else data
+        if self.record_index is not None:
+            return self._dense(masked)
+        positions, values = self.items()
+        wrap = np.ma.asarray if masked else np.asarray
+        if not positions:
+            return wrap([])
+        if not positions[0]:
+            return wrap(values[-1])
+        pos = np.asarray(positions)
+        if self.record_index is None and pos.shape[1] != len(self.lu):
+            # Old writers sometimes inferred the number of scan axes from the sample.
+            self.lu = tuple(map(int, pos.min(axis=0)))
+            self.rd = tuple(map(int, pos.max(axis=0) + 1))
+        shape = tuple(r - l for l, r in zip(self.lu, self.rd))
+        offsets = tuple((pos - np.asarray(self.lu)).T)
+        data = np.asarray(values)
+        fill = np.nan if np.issubdtype(data.dtype, np.floating) else 0
+        result = np.full(shape + data.shape[1:], fill, dtype=data.dtype)
+        if masked:
+            result = np.ma.array(result, mask=True)
+        result[offsets] = data
+        return result
+
+    def _dense(self, masked):
+        """Place contiguous runs directly, avoiding a position tuple per sample."""
+        result = None
+        for start, batch in self.iter_blocks():
+            data = np.asanyarray(batch)
+            if result is None:
+                fill = np.nan if data.dtype.kind == "f" else 0
+                result = np.full(self.shape, fill, dtype=data.dtype)
+                if masked:
+                    result = np.ma.array(result, mask=True)
+            elif result.dtype != data.dtype:
+                result = result.astype(np.result_type(result.dtype, data.dtype))
+            if np.ma.isMaskedArray(data) and not np.ma.isMaskedArray(result):
+                result = np.ma.array(result, mask=False)
+            if start:
+                offset = tuple(i - base for i, base in zip(start, self.lu))
+                target = (*offset[:-1], slice(offset[-1], offset[-1] + len(data)))
+                result[target] = data
+            else:
+                result[...] = data[-1]
+        if result is None:
+            return np.ma.asarray([]) if masked else np.asarray([])
+        return result
+
+    def _independent(self):
         # Handle pattern-based storage (independent arrays from set_array)
         if self._storage_type == "pattern" and self._pattern is not None:
             from .array_utils import generate_from_pattern
@@ -341,7 +438,8 @@ class Array:
 
         # Handle data-based storage for independent arrays (from set_array without pattern)
         # When lu and rd are empty, this is an independent array stored as single element
-        if self._storage_type == "data" and not self.lu and not self.rd and self.inner_shape:
+        if self._storage_type in ("data", "fixed") and not self.lu and not self.rd and (
+                self.inner_shape or self._storage_type == "fixed"):
             # Read directly from file or cache
             if self._cached_array is not None:
                 return self._cached_array
@@ -353,173 +451,15 @@ class Array:
                         _, data = dill.load(f)
                 self._cached_array = data
                 return data
-            return np.array([])
+            raise FileNotFoundError(self._file)
 
-        # Handle regular sparse storage (append-based)
-        pos, data = self.items()
+        raise StorageIntegrityError("Invalid independent array metadata")
 
-        # Always return full array, ignore self._slice
-        shape = tuple(r - l for l, r in zip(self.lu, self.rd))
-        pos = np.asarray(pos) - np.asarray(self.lu)
-
-        data = np.asarray(data)
-        if data.size == 0:
-            return np.array([])
-
-        inner_shape = data.shape[1:]
-        full_shape = shape + inner_shape
-
-        # Create output array with appropriate fill value
-        dtype = data.dtype if hasattr(data.dtype, "kind") else float
-        # Use NaN for float types, 0 for integer types to avoid cast warning
-        if np.issubdtype(dtype, np.floating):
-            fill_value = np.nan
-        else:
-            fill_value = 0
-        x = np.full(full_shape, fill_value, dtype=dtype)
-
-        # Fill in the data
-        if pos.size > 0:
-            x[tuple(pos.T)] = data
-        return x
-
-    def _index_in_slice(self, slice_obj: slice | int, index: int) -> bool:
-        """Check if index is within a slice."""
-        if isinstance(slice_obj, int):
-            return slice_obj == index
-
-        start, stop, step = slice_obj.start, slice_obj.stop, slice_obj.step
-        if start is None:
-            start = 0
-        if step is None:
-            step = 1
-        if stop is None:
-            stop = sys.maxsize
-
-        if step > 0:
-            return start <= index < stop and (index - start) % step == 0
-        else:
-            return stop < index <= start and (index - start) % step == 0
-
-    def _full_slice(
-        self, slice_tuple: slice | int | EllipsisType | tuple
-    ) -> tuple[tuple, list, list]:
-        """Normalize slice to full dimensions."""
-        ndim = len(self.lu)
-        if self.inner_shape:
-            ndim += len(self.inner_shape)
-
-        if isinstance(slice_tuple, slice):
-            slice_tuple = (slice_tuple,) + (slice(0, sys.maxsize, 1),) * (ndim - 1)
-        elif slice_tuple is ...:
-            slice_tuple = (slice(0, sys.maxsize, 1),) * ndim
-        else:
-            head, tail = (), ()
-            for i, s in enumerate(slice_tuple):
-                if s is ...:
-                    head = slice_tuple[:i]
-                    tail = slice_tuple[i + 1 :]
-                    break
-            else:
-                head = slice_tuple
-            slice_tuple = head + (slice(0, sys.maxsize, 1),) * (
-                ndim - len(head) - len(tail)
-            ) + tail
-
-        slice_list = []
-        contract = []
-        reversed_dims = []
-
-        for i, s in enumerate(slice_tuple):
-            if isinstance(s, int):
-                if s >= 0:
-                    slice_list.append(slice(s, s + 1, 1))
-                elif i < len(self.lu):
-                    s = self.rd[i] + s
-                    slice_list.append(slice(s, s + 1, 1))
-                else:
-                    slice_list.append(slice(s, s - 1, -1))
-                contract.append(i)
-            else:
-                start, stop, step = s.start, s.stop, s.step
-                if step is None:
-                    step = 1
-                if step < 0 and i < len(self.lu):
-                    step = -step
-                    reversed_dims.append(i)
-                    if start is None and stop is None:
-                        start, stop = 0, sys.maxsize
-                    elif start is None:
-                        start, stop = self.lu[i], sys.maxsize
-                    elif stop is None:
-                        start, stop = 0, start + self.lu[i]
-                    else:
-                        start, stop = stop + self.lu[i] + 1, start + self.lu[i] + 1
-
-                if start is None:
-                    start = 0
-                elif start < 0 and i < len(self.lu):
-                    start = self.rd[i] + start
-                if stop is None:
-                    stop = sys.maxsize
-                elif stop < 0 and i < len(self.lu):
-                    stop = self.rd[i] + stop
-
-                slice_list.append(slice(start, stop, step))
-
-        return tuple(slice_list), contract, reversed_dims
-
-    def __getitem__(self, slice_tuple):
-        """Support numpy-style indexing."""
-        # Convert single index to tuple
-        if not isinstance(slice_tuple, tuple):
-            slice_tuple = (slice_tuple,)
-
-        # Fast path for pattern-based 1D arrays with simple indexing
-        if (self._storage_type == "pattern" and self._pattern is not None
-                and len(slice_tuple) == 1):
-            from .array_utils import compute_index
-
-            try:
-                return compute_index(self._pattern, slice_tuple[0])
-            except (TypeError, ValueError):
-                # Fall through to full array generation if compute fails
-                pass
-
-        full_slice, contract, reversed_dims = self._full_slice(slice_tuple)
-
-        # Get full array
-        ret = self.toarray()
-
-        if ret.size == 0:
-            return ret
-
-        ndim = len(ret.shape)
-
-        # Build slice tuple for the result
-        slices = []
-        for i in range(ndim):
-            s = full_slice[i] if i < len(full_slice) else slice(None)
-            if i in contract:
-                # Use integer index for contracted dimensions
-                slices.append(s.start if isinstance(s, slice) else 0)
-            elif isinstance(s, slice):
-                # Normalize slice bounds relative to array bounds
-                start = s.start if s.start is not None else 0
-                stop = s.stop if s.stop is not None else ret.shape[i]
-                # Clamp to valid range
-                start = max(0, min(start, ret.shape[i]))
-                stop = max(0, min(stop, ret.shape[i]))
-                if i in reversed_dims:
-                    # For reversed dims, swap start/stop and use negative step
-                    # Use None instead of -1 for stop to include index 0
-                    rev_start = stop - 1 if stop > 0 else None
-                    rev_stop = start - 1 if start > 0 else None
-                    slices.append(slice(rev_start, rev_stop, -1))
-                else:
-                    slices.append(slice(start, stop, s.step))
-            else:
-                slices.append(s)
-
-        ret = ret.__getitem__(tuple(slices))
-        return ret
+    def __getitem__(self, index):
+        """Follow NumPy indexing of the dense grid. Use at() for scan coordinates."""
+        if self._storage_type == "numeric" and self.shape:
+            if isinstance(index, slice) and index.step in (1, None):
+                return _records.fixed(self, index)
+            if isinstance(index, (int, np.integer)) and not isinstance(index, bool):
+                return _records.fixed(self, int(index))
+        return self.toarray()[index]

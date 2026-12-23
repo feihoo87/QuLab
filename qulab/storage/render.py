@@ -5,7 +5,6 @@ import re
 from typing import TYPE_CHECKING, Optional, Union
 
 if TYPE_CHECKING:
-    from .attachment import Attachment
     from .dataset import Dataset
     from .document import Document
     from .local import LocalStorage
@@ -148,7 +147,7 @@ class ContentRenderer:
         Args:
             attachment_id: Attachment ID
             format: URL format - "data" (base64 data URL), "path" (filesystem path),
-                   or "link" (HTTP link if base_url configured)
+                   "thumbnail" (PNG data URL), or "link" (HTTP if configured)
 
         Returns:
             URL string suitable for embedding
@@ -161,6 +160,11 @@ class ContentRenderer:
 
         attachment = Attachment.load(self.storage, attachment_id)
 
+        if format == "thumbnail":
+            preview = attachment.thumbnail()
+            if preview is None:
+                raise ValueError("No thumbnail available")
+            return "data:image/png;base64," + base64.b64encode(preview).decode("ascii")
         if format == "data":
             # Return base64 data URL
             data = attachment.read()
@@ -170,7 +174,6 @@ class ContentRenderer:
         elif format == "path":
             # Return filesystem path (only works locally)
             # Note: attachments are stored in chunks, return the chunk path
-            from pathlib import Path
             hash_prefix = attachment._chunk_hash[:2]
             hash_suffix = attachment._chunk_hash[2:4]
             chunk_path = (
@@ -221,6 +224,8 @@ class ContentRenderer:
             "id": attachment.id,
             "name": attachment.name,
             "mime_type": attachment.mime_type,
+            "thumbnail_hash": attachment.thumbnail_hash,
+            "ref_count": attachment.ref_count,
             "size": attachment.size,
             "ctime": attachment.ctime.isoformat() if attachment.ctime else None,
             "meta": attachment.meta,
@@ -245,7 +250,8 @@ class ContentRenderer:
             for att_id in attachments:
                 try:
                     info = self.get_attachment_info(att_id)
-                    url = self.get_attachment_url(att_id, format="data")
+                    kind = "thumbnail" if info["thumbnail_hash"] else "data"
+                    url = self.get_attachment_url(att_id, format=kind)
                     if info["mime_type"].startswith("image/"):
                         items.append(
                             f'<div class="attachment image">'

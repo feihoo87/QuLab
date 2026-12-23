@@ -1,15 +1,29 @@
 """LocalStorage implementation - file-based storage with SQLite metadata."""
 
+import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterator, List, Optional, Union
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import NullPool
 
 from .base import Storage
+from .backup import backup_storage
+from . import _assets, _schema, _compression
+from .attachment import AttachmentRef
+from ._records import delete_dataset
+from ._journal import Transaction
+
+from .models.base import reserve_writer
 
 if TYPE_CHECKING:
     from datetime import datetime
+
+    from .attachment import Attachment
+    from .dataset import Dataset
+    from .document import Document
 
 
 class LocalStorage(Storage):
@@ -18,42 +32,99 @@ class LocalStorage(Storage):
     Stores metadata in SQLite and data in content-addressed chunks on disk.
     """
 
-    def __init__(self, base_path: Union[str, Path], db_url: Optional[str] = None):
+    def __init__(self, base_path: Union[str, Path], db_url: Optional[str] = None,
+                 *, track_access: bool = True, read_only: bool = False,
+                 compression: str = "none"):
         """Initialize local storage.
 
         Args:
             base_path: Base directory for all storage files
             db_url: SQLAlchemy database URL (default: sqlite:///{base_path}/storage.db)
+            track_access: Persist access time on object loads (default True).
+            read_only: Open an existing local database without initializing or touching it.
+            compression: New numeric blocks use none, lz4 or zstd.
         """
-        self.base_path = Path(base_path)
-        self.base_path.mkdir(parents=True, exist_ok=True)
-
-        # Database connection
-        if db_url is None:
-            db_url = f"sqlite:///{self.base_path / 'storage.db'}"
-        self.engine = create_engine(db_url)
+        self.compression = _compression.check(compression)
+        self.read_only = read_only
+        self.track_access = track_access and not read_only
+        self.base_path = Path(base_path).resolve()
+        self.chunks_path = self.base_path / "chunks"
+        if read_only:
+            if db_url is not None:
+                raise ValueError("Read-only access requires the local SQLite layout")
+            if not self.database.is_file():
+                raise FileNotFoundError(self.database)
+            uri = self.database.as_uri() + "?mode=ro"
+            self.engine = create_engine(
+                "sqlite://", poolclass=NullPool, creator=lambda: sqlite3.connect(
+                    uri, uri=True, timeout=10, check_same_thread=False))
+        else:
+            self.base_path.mkdir(parents=True, exist_ok=True)
+            self.engine = create_engine(db_url or f"sqlite:///{self.database}")
         self.Session = sessionmaker(bind=self.engine)
+        if read_only:
+            return
 
         # Enable WAL mode for SQLite to improve concurrent access performance
         @event.listens_for(self.engine, "connect")
         def set_sqlite_wal_mode(dbapi_conn, connection_record):
             """Enable WAL mode for SQLite database."""
-            import sqlite3
             if isinstance(dbapi_conn, sqlite3.Connection):
+                dbapi_conn.execute("PRAGMA busy_timeout=10000")
                 dbapi_conn.execute("PRAGMA journal_mode=WAL")
 
         # Initialize tables
         from .models import Base
 
+        if self.engine.dialect.name == "sqlite":
+            with self.engine.connect() as conn:
+                _schema.check_version(conn)
+                existing = {r[1] for r in conn.exec_driver_sql("PRAGMA table_info(datasets)")}
+                if existing and "owner_run" not in existing:
+                    raise ValueError(
+                        "Old layout. Run 'qulab storage migrate SOURCE DESTINATION'."
+                    )
         Base.metadata.create_all(self.engine)
-
-        # Subdirectories
-        self.documents_path = self.base_path / "documents"
-        self.datasets_path = self.base_path / "datasets"
-        self.chunks_path = self.base_path / "chunks"
+        if self.engine.dialect.name == "sqlite":
+            _schema.initialize(self)
 
         for p in [self.documents_path, self.datasets_path, self.chunks_path]:
             p.mkdir(parents=True, exist_ok=True)
+        _assets.collect(self)
+
+    @property
+    def database(self):
+        """Path of the default local metadata database."""
+        return self.base_path / "storage.db"
+
+    @property
+    def datasets_path(self):
+        """Directory for private array streams."""
+        return self.base_path / "datasets"
+
+    @property
+    def documents_path(self):
+        """Local documents directory."""
+        return self.base_path / "documents"
+
+    def backup(self, repository, *, compression="zstd"):
+        """Capture a deduplicated snapshot of this local SQLite store."""
+        if not self.read_only and self.engine.url.database != str(self.database):
+            raise ValueError("Backups require the default storage.db layout")
+        return backup_storage(self.base_path, repository, compression=compression)
+
+    def require_write(self):
+        """Refuse file creation before SQLite can reject read-only metadata writes."""
+        if self.read_only:
+            raise PermissionError("Storage is read-only")
+
+    @contextmanager
+    def transaction(self):
+        """Open one SQLite transaction for journal metadata and array ranges."""
+        if self.engine.dialect.name != "sqlite":
+            raise ValueError("The local journal requires SQLite")
+        with self.Session() as session, session.begin(), Transaction(self, session) as tx:
+            yield tx
 
     @property
     def is_remote(self) -> bool:
@@ -112,10 +183,10 @@ class LocalStorage(Storage):
                 before=before,
                 after=after,
                 offset=offset,
-                limit=limit,
+                limit=limit, references_only=True,
             )
-            for doc in docs:
-                yield DocumentRef(doc.id, self, name=doc.name)
+        for doc in docs:
+            yield DocumentRef(doc.id, self, name=doc.name)
 
     def count_documents(
         self,
@@ -168,13 +239,14 @@ class LocalStorage(Storage):
         tags: Optional[List[str]] = None,
         content: Optional[str] = None,
         content_type: str = "text/markdown",
+        *, machine: Optional[str] = None, sample: Optional[str] = None,
     ) -> "DatasetRef":
         """Create a new dataset."""
         from .dataset import Dataset
 
         return Dataset.create(
             self, name, description, config=config, script=script, tags=tags,
-            content=content, content_type=content_type
+            content=content, content_type=content_type, machine=machine, sample=sample
         )
 
     def get_dataset(self, id: int) -> "Dataset":
@@ -183,7 +255,7 @@ class LocalStorage(Storage):
 
         return Dataset.load(self, id)
 
-    def query_datasets(
+    def query_datasets(  # pylint: disable=too-many-arguments
         self,
         name: Optional[str] = None,
         tags: Optional[List[str]] = None,
@@ -191,6 +263,7 @@ class LocalStorage(Storage):
         after: Optional["datetime"] = None,
         offset: int = 0,
         limit: int = 100,
+        *, machine: Optional[str] = None, sample: Optional[str] = None,
     ) -> Iterator["DatasetRef"]:
         """Query datasets with filters."""
         from .models import query_datasets
@@ -203,24 +276,26 @@ class LocalStorage(Storage):
                 before=before,
                 after=after,
                 offset=offset,
-                limit=limit,
+                limit=limit, references_only=True, machine=machine, sample=sample,
             )
-            for ds in datasets:
-                yield DatasetRef(ds.id, self, name=ds.name)
+        for ds in datasets:
+            yield DatasetRef(ds.id, self, name=ds.name, machine=ds.machine, sample=ds.sample)
 
-    def count_datasets(
+    def count_datasets(  # pylint: disable=too-many-arguments
         self,
         name: Optional[str] = None,
         tags: Optional[List[str]] = None,
         before: Optional["datetime"] = None,
         after: Optional["datetime"] = None,
+        *, machine: Optional[str] = None, sample: Optional[str] = None,
     ) -> int:
         """Count datasets matching filters."""
         from .models import count_datasets
 
         with self._get_session() as session:
             return count_datasets(
-                session, name=name, tags=tags, before=before, after=after
+                session, name=name, tags=tags, before=before, after=after,
+                machine=machine, sample=sample
             )
 
     # Tag editing API for Documents
@@ -472,45 +547,6 @@ class LocalStorage(Storage):
             )
 
 
-class AttachmentRef:
-    """Lightweight reference to an attachment in local storage."""
-
-    def __init__(self, id: int, storage: LocalStorage, name: str = ""):
-        self.id = id
-        self.storage = storage
-        self.name = name
-
-    def get(self) -> "Attachment":
-        """Load the full attachment."""
-        from .attachment import Attachment
-
-        return Attachment.load(self.storage, self.id)
-
-    def delete(self) -> bool:
-        """Delete the attachment.
-
-        Returns:
-            True if deleted, False if still referenced by datasets/documents
-        """
-        from .models import Attachment as AttachmentModel
-
-        with self.storage._get_session() as session:
-            att = session.get(AttachmentModel, self.id)
-            if att is None:
-                return False
-
-            # Check if still referenced
-            if att.datasets or att.documents:
-                return False
-
-            session.delete(att)
-            session.commit()
-            return True
-
-    def __repr__(self) -> str:
-        return f"AttachmentRef(id={self.id}, name={self.name!r})"
-
-
 class DocumentRef:
     """Lightweight reference to a document in local storage."""
 
@@ -531,6 +567,7 @@ class DocumentRef:
         from .models.script import decrement_script_ref
 
         with self.storage._get_session() as session:
+            reserve_writer(session)
             doc = session.get(DocumentModel, self.id)
             if doc:
                 # Decrement script ref count if applicable
@@ -538,6 +575,7 @@ class DocumentRef:
                     decrement_script_ref(session, doc.script_id)
                 session.delete(doc)
                 session.commit()
+                _assets.collect(self.storage)
                 return True
             return False
 
@@ -548,7 +586,10 @@ class DocumentRef:
 class DatasetRef:
     """Lightweight reference to a dataset in local storage."""
 
-    def __init__(self, id: int, storage: LocalStorage, name: str = ""):
+    def __init__(  # pylint: disable=too-many-arguments
+        self, id: int, storage: LocalStorage, name: str = "", *, machine=None, sample=None
+    ):
+        self.machine, self.sample = machine, sample
         self.id = id
         self.storage = storage
         self.name = name
@@ -561,15 +602,7 @@ class DatasetRef:
 
     def delete(self) -> bool:
         """Delete the dataset."""
-        from .models import Dataset as DatasetModel
-
-        with self.storage._get_session() as session:
-            ds = session.get(DatasetModel, self.id)
-            if ds:
-                session.delete(ds)
-                session.commit()
-                return True
-            return False
+        return delete_dataset(self.storage, self.id)
 
     def __repr__(self) -> str:
         return f"DatasetRef(id={self.id}, name={self.name!r})"

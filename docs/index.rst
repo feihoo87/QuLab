@@ -11,11 +11,13 @@ Welcome to QuLab's documentation!
    :titlesonly:
 
    introduction
+   architecture
+   cli/index
    source/modules
-   auto/cli
-   auto/design
    visualization/index
    fit/index
+   experiment/index
+   device/index
 
 
 

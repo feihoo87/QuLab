@@ -642,7 +642,7 @@ class TestDatasetSetArray:
 
         # Verify array was created with data storage
         random_array = dataset.get_array("random")
-        assert random_array._storage_type == "data"
+        assert random_array._storage_type == "numeric"
         assert random_array._pattern is None
 
         # Verify data can be retrieved

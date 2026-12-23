@@ -598,7 +598,7 @@ ds.append(
     data={"frequency": 5.21e9, "amplitude": 0.6, "phase": 0.1}
 )
 
-# 刷新到磁盘
+# 逐点追加已在返回前提交，旧调用可以保留 flush()
 ds.flush()
 ```
 
@@ -639,12 +639,13 @@ positions, values = arr.items()
 
 # NumPy 风格切片
 subset = arr[0:10, 0:5]
-single = arr[5, 3]
+single = arr[0, 1]
+point = arr.at((0, 1))  # 扫描位置
 ```
 
 ### 设置独立数组
 
-使用 `set_array` 存储与位置无关的独立数组（如坐标轴、偏置点等）。系统会自动检测数组是否可用 `linspace`、`logspace` 等简单方式生成，仅存储参数而非完整数据，显著减少存储空间。
+使用 `set_array` 存储与位置无关的独立数组，例如坐标轴和偏置点。写入时会尝试用 `linspace`、`logspace` 等参数重建数组。只有重建的类型、形状和逐元素字节都一致时才保存参数，其余情况保留原数组。这样，`[0., 2e-9, 4e-9, 6e-9]` 秒不会因默认浮点容差被压成常量。已丢失的旧坐标需要从原始记录找回。
 
 ```python
 # 存储坐标轴数组 - 自动检测为 linspace，仅存储参数
@@ -669,9 +670,9 @@ print(freq_axis.shape)  # (101,)
 freq_data = freq_axis.toarray()
 print(freq_data[0])     # 5000000000.0
 
-# 支持索引和切片（不生成完整数组，直接计算）
-val = freq_axis[50]           # 直接计算中间值
-subset = freq_axis[20:30]     # 直接计算子范围
+# 索引和切片与完整读回使用同一套舍入规则
+val = freq_axis[50]
+subset = freq_axis[20:30]
 ```
 
 ### 存储优化说明
@@ -688,7 +689,7 @@ subset = freq_axis[20:30]     # 直接计算子范围
 
 **优势：**
 - 大幅减少存储空间（如 1M 点的 linspace 仅存储 3 个参数）
-- 索引和切片直接计算，无需生成完整数组
+- 首次索引或切片会在内存中重建并缓存整条坐标，后续访问复用该数组
 - 适合存储大型坐标轴、偏置点表等实验参数
 
 **示例：**
@@ -702,19 +703,18 @@ ds = ds_ref.get()
 ds.set_array('frequency', np.linspace(5e9, 5.1e9, 10001))  # 仅存储 3 个参数
 ds.set_array('bias', np.linspace(-1, 1, 101))
 
-# 存储实验数据（append 模式）
-for i in range(101):
-    for j in range(10001):
-        ds.append(
-            position=(i, j),
-            data={'amplitude': np.random.rand(), 'phase': np.random.rand()}
-        )
+# 让生成器逐点产生数据，按批提交
+ds.append_many(
+    ((i, j), {'amplitude': np.random.rand(), 'phase': np.random.rand()})
+    for i in range(101)
+    for j in range(10001)
+)
 
 # 高效访问坐标轴数据
 freq = ds.get_array('frequency')
 bias = ds.get_array('bias')
 
-# 直接计算索引值，不生成完整数组
+# 通过缓存数组取出坐标
 print(freq[5000])   # 中间频率值
 print(bias[50])     # 中间偏置值
 
@@ -900,34 +900,165 @@ docs = list(storage.query_documents(
 ))
 ```
 
-### 数据集批量追加
+### 数据集批量追加与按位置读取
+
+已知一批结果时用 `append_many`，每个元素是扫描位置和该点的字段字典。以下示例从非零位置开始，保留一个未测点，每个 IQ 样本包含两个复数。
 
 ```python
 import numpy as np
+from qulab.storage import LocalStorage
 
-# 创建数据集
-ds_ref = storage.create_dataset("sweep", {"dimensions": [100, 100]})
-ds = ds_ref.get()
-
-# 批量追加数据
-for i in range(100):
-    for j in range(100):
-        ds.append(
-            position=(i, j),
-            data={
-                "x": i * 0.1,
-                "y": j * 0.1,
-                "z": np.sin(i * 0.1) * np.cos(j * 0.1)
-            }
-        )
-        # 定期刷新
-        if (i * 100 + j) % 1000 == 0:
-            ds.flush()
-
-ds.flush()
+storage = LocalStorage("my-store", track_access=False)
+ds = storage.create_dataset("sweep", {"type": "IQ"}).get()
+rows = (
+    ((i, j), {"x": float(i), "iq": np.array([i + 1j*j, j - 1j*i])})
+    for i in range(2, 102)
+    for j in range(3, 13)
+    if (i, j) != (8, 5)
+)
+count = ds.append_many(rows, batch_size=512, max_bytes=16 * 1024 * 1024)
+iq = ds.get_array("iq")
+sample = iq.at((2, 3))
+grid = iq.toarray(masked=True)
+assert count == 999 and grid.shape == (100, 10, 2)
+assert np.array_equal(sample, grid[0, 0])
+assert grid.mask[6, 2].all()
 ```
 
+- `append(position, data)` 每点提交。需要每个点尽快对其他读者可见时用它。已有数据集的读者要重新获取数据集和数组，才能看到其他写入者后续提交的点。
+- `append_many` 返回输入点数。默认每 512 点或序列化数据累计达到 16 MiB 提交一次，以先到者为准。不会拆开一个点，单个大样本可能超过字节阈值。生成器可以重复使用同一块 NumPy 缓冲区。失败仅回滚当前批，先前成功的批次保留。远程客户端按点数分组发送，服务端再按字节阈值拆批。
+- 同一字段的扫描维数和单点样本形状须保持一致。坐标轴用 `ds.set_array` 单独保存。已绑定数据集的数组不能直接覆盖或删除文件。跨进程传递数据集 ID 和字段名，或显式传值，索引数组句柄不支持直接 pickle。
+- `at((i, j))` 接收实际扫描位置，重复记录取最后一次，缺点时本地抛出 `KeyError`。老式扫描文件未建索引前按顺序查找。`iter()` 按写入顺序保留所有重复记录。
+- `toarray()` 和普通切片会构造完整的密集数组，零下标对应 `lu`。用 `toarray(masked=True)` 区分未测点和实测零值。跨度很大的稀疏扫描优先用 `at` 或 `iter`。
+- `track_access=False` 关闭加载时更新访问时间。常规打开仍会初始化目录和数据库结构。要离线只读检查已有库，请使用下面的检查工具。
+
+### 分块读取
+
+```python
+for start, samples in iq.iter_blocks():
+    i, j = start
+    # 第 k 个样本来自扫描位置 (i, j + k)
+    print(i, j, samples.shape)
+
+from qulab.experiment import Archive
+
+archive = Archive(storage)
+for item in archive.search(limit=5, execution="completed"):
+    run = archive.open(item["id"])
+    print(run.id, run.dataset_id, run.dataset.keys())
+```
+
+- `iter_blocks()` 返回实际写入顺序的起点和一批样本。数值块的第 0 维是块内点数，后续维度是单点形状。块长由写入边界及布局决定，不能假设固定。重复位置保留历史。
+- 单点超过 1 MiB 时仍完整读取该样本，分页校验。非生成式独立数值数组通过 `ds.set_array` 写入，`array[100:200]` 或 `array[-1]` 只读取首轴范围覆盖的页。扫描流的普通 NumPy 切片仍会构造密集网格。
+- 已有库可通过 `LocalStorage("my-store", read_only=True)` 按只读模式打开。实验 Run 的字段也能通过 `storage.get_dataset(run.dataset_id)` 读取。原生数组位置为 `(step_id,)`，命名维度、掩码、贡献计数和实际尝试信息建议通过 `run.data` 和 `run.attempts()` 读取。
+
+### 复测本地存储性能
+
+在 QuLab 项目根目录执行。基准只使用临时库，预先生成每点两个标量和一个长度为 16 的复数向量。输出多次运行的中位数，分别计量含刷新操作的写入时间、事务数、块数、整列读取和八次独立位置读取。耗时受文件系统和磁盘缓存影响。
+
+```bash
+uv run python tests/storage/benchmark_append.py
+uv run python tests/storage/benchmark_append.py --points 10000 --batch-only
+```
+
+### 检查已有存储目录
+
+先暂停写入和删除，确保数据库与文件来自同一个时间点。下列入口适用于默认的本地 SQLite 布局，要求目录内已有 `storage.db`。
+
+```bash
+uv run python -m qulab.storage check -d my-store
+uv run python -m qulab.storage check -d my-store --full
+```
+
+```python
+from qulab.storage import verify_storage
+
+report = verify_storage("my-store", full=True)
+print(report["errors"], report["warnings"], report["unverified_arrays"])
+```
+
+快速检查覆盖 SQLite 结构、外键、重复字段名、配置和脚本引用计数、引用文件是否存在以及索引末端是否越界。`--full` 还会校验引用块的哈希、已索引记录的长度和 CRC32，报告未被索引的字节间隙。检查不会加载 pickle 对象、建表、修复或删除数据。命令输出 JSON，有错误时退出码为 1。
+
+`blocks_verified` 与 `records_verified` 分别记录已校验的块数与样本数。存在实验日志时还检查 Run 与数据集的关联、字段引用及块内位置。`unverified_arrays` 统计缺少校验值的非分块文件。生成式坐标没有数据文件。发现未提交的尾部字节时会发出警告，检查器不扫描全部孤立文件。清空的错误列表仅代表上述检查通过。
+
+### 机台、样品和运行归属
+
+```python
+from qulab.storage import LocalStorage
+
+store = LocalStorage("my-store", compression="lz4")
+ref = store.create_dataset("S21", {}, machine="rig-1", sample="chip-A")
+for hit in store.query_datasets(machine="rig-1", sample="chip-A"):
+    print(hit.id, hit.machine, hit.sample, hit.get().owner_run)
+print(store.count_datasets(sample="chip-A"))
+```
+
+`machine` 和 `sample` 是两个独立的可选字符串字段，按原值精确匹配，可与名称、标签和时间组合筛选。省略时存为 NULL，查询中省略表示不限。普通扫描的 `owner_run` 为空，运行归档生成的 Dataset 会记录对应的 Run ID。机台名称与执行后端的 `target` 可以不同。不会从主机名、配置或旧描述自动推测归属。
+
+本地与远程 Dataset 使用相同的创建和筛选参数。命令行可使用 `qulab storage dataset create S21 --machine rig-1 --sample chip-A --data-path my-store` 以及 `qulab storage dataset query --sample chip-A --data-path my-store`。
+
+### 附件与缩略图
+
+先上传附件，再关联到数据集或文档。首次关联前附件保持可用，取消上传可用 `ref.delete()` 手动释放。显式关联和正文中有效的 `attachment://123` 链接均计入引用，同一对象只计一次。文档的每个已保存版本各算一个对象。删除最后一个所有者、移除最后一个关联或改掉最后一处链接，会自动回收附件。已经存在正文链接时，仅调用 `remove_attachment` 不会释放该附件。
+
+```python
+from qulab.storage import ContentRenderer
+
+image = store.create_attachment("spectrum.png")
+doc = store.create_document("S21 report", {}, content=f"![S21](attachment://{image.id})")
+item = image.get()
+print(item.ref_count, item.thumbnail_hash)
+if item.thumbnail_hash:
+    preview_png = item.thumbnail()
+    preview_url = ContentRenderer(store).get_attachment_url(item.id, format="thumbnail")
+```
+
+支持 JPEG、PNG、GIF、WebP、TIFF、BMP 和 ICO。自动取首帧、按方向校正，保持比例缩至 256 × 256 以内，存为 PNG。源图超过 3200 万像素、格式不支持或无法解码时保留原件，`thumbnail()` 返回 `None`。HTML 附件列表优先用缩略图，直接读取和下载仍取原件。
+
+### 选择数值压缩
+
+`LocalStorage(path, compression="none")` 默认不压缩。可选 `"lz4"` 或 `"zstd"`，仅作用于这个实例新写入的数值块。用 `Archive(store)` 将同一策略用于实验归档。可以在同一文件混用不同编码，重开时自动识别。小于 64 字节的块、单页压缩后没有节省空间的块保留原始字节。文档、配置、脚本、原始附件及非数值对象保留原有编码。
+
+### 升级本地库
+
+仅操作可信的本地 SQLite 库。需要保留原库时先直接运行以下命令，避免提前用可写模式打开源目录。迁移前暂停写入，尤其是源目录同时包含两个独立数据库时。源目录和目标目录须互不包含，目标须尚不存在。
+
+```bash
+uv run python -m qulab.storage migrate old-store new-store --dry-run
+uv run python -m qulab.storage migrate old-store new-store --compression zstd
+uv run python -m qulab.storage check -d new-store --full
+```
+
+- 预检只识别目录和数据库布局，不验证全部数据。正式迁移在目标旁的临时目录内完成，检查通过后改名发布。失败时保留源库。空间预算应包括目标库和正在重写的单个数组。
+- 支持当前库、早期的 `storage.db` 和独立的 `runs.sqlite3`（NPZ / QLF1 结果）。保留已有 Run ID 和尝试记录，冲突时停止。没有校验索引的旧对象流按原样复制，检查结果中的 `unverified_arrays` 会标明数量。
+- 省略 `--compression` 保留现有块编码，独立日志默认以未压缩数值块导入。显式指定 `none`、`lz4` 或 `zstd` 可重写数值块，并更新字段偏移。旧版统一库首次可写打开时，会补充缺失的列、索引、正文引用和缩略图。只读模式不升级。
+- 也可调用 `migrate_storage(source, destination, compression="zstd", dry_run=False)`。对外交换单次实验仍使用 `run.export` 或 `archive.export_runs`。
+
+### 增量备份与恢复
+
+```bash
+uv run python -m qulab.storage backup my-store backup-repo --compression zstd
+uv run python -m qulab.storage backups backup-repo
+uv run python -m qulab.storage restore backup-repo restored-store
+uv run python -m qulab.storage restore backup-repo earlier-store --snapshot SNAPSHOT_ID
+```
+
+```python
+from qulab.storage import list_backups, restore_storage
+
+snapshot = store.backup("backup-repo")
+print(snapshot["new_objects"], snapshot["reused_objects"], snapshot["written_bytes"])
+print(list_backups("backup-repo"))
+restore_storage("backup-repo", "recovered", snapshot=snapshot["snapshot"])
+```
+
+备份范围为默认 `storage.db`、引用的内容块和数组文件。每次扫描并校验源库，按内容复用已有对象，`written_bytes` 是本次新增对象的实际字节数，不含清单。仓库压缩默认 Zstd，也可用 LZ4 或不压缩。保持同一算法能最大化复用。重复快照仍有读取和检查开销。
+
+每份清单可独立恢复，须同时保留其引用的共享对象。恢复默认选最新快照，指定历史版本时用 `backups` 返回的完整 ID。目标须是独立的新目录。损坏或缺失会使恢复失败。备份期间可继续追加已索引数据，避免并发删除或改写历史文件，遇到文件被删除需重试。仓库建议放在另一块磁盘或独立主机，按来源分开，定期恢复演练。当前不自动安排备份、清理快照或加密。
+
 ### 远程存储使用
+
+远程服务只应在可信环境中使用。写入请求若超时，先核对服务端已提交的位置和记录数。网络超时无法确定服务器是否已经提交，直接重发可能产生重复点。
 
 ```python
 from qulab.storage import RemoteStorage
@@ -1215,6 +1346,8 @@ html = renderer.render_html(doc.content)
 
 ### 6. 数据备份
 
+暂停写入与删除，关闭访问该目录的连接后再复制整个目录。保留 SQLite 伴随文件、数组和内容块。恢复时先在独立目录上运行完整检查。
+
 ```python
 import shutil
 from datetime import datetime
@@ -1254,15 +1387,7 @@ except Exception as e:
 
 ### 数据损坏
 
-```python
-# 如果数据损坏，可以尝试从 chunk 恢复
-from qulab.storage.chunk import load_chunk
-
-try:
-    data = load_chunk(chunk_hash, base_path=storage.base_path)
-except Exception as e:
-    print(f"Chunk corrupted: {e}")
-```
+遇到 `StorageIntegrityError` 时停止向受影响的库写入，保留原目录。在副本上运行 `check --full`，定位报错的数组或内容块，核对备份。多个对象可能共享同一内容块，直接覆盖或删除会影响其他引用。
 
 ## API 参考
 
@@ -1283,7 +1408,7 @@ except Exception as e:
 | `get_attachment(id)` | 获取附件 |
 | `query_attachments(name, mime_type, offset, limit)` | 查询附件 |
 | `count_attachments(name, mime_type)` | 计数附件 |
-| `create_dataset(name, description, config, script, tags, content, content_type)` | 创建数据集 |
+| `create_dataset(name, description, config, script, tags, content, content_type, *, machine, sample)` | 创建数据集 |
 | `get_dataset(id)` | 获取数据集 |
 | `query_datasets(**filters)` | 查询数据集 |
 | `count_datasets(**filters)` | 计数数据集 |
@@ -1337,11 +1462,14 @@ except Exception as e:
 
 | 属性/方法 | 说明 |
 |------|------|
+| `machine` / `sample` | 机台与样品标识 |
+| `owner_run` | 所属 Run ID，普通 Dataset 为空 |
 | `keys()` | 获取数组键列表 |
 | `get_array(key)` | 获取数组 |
 | `create_array(key, inner_shape)` | 创建数组 |
 | `set_array(key, data)` | 设置独立数组（自动检测 linspace/logspace 模式） |
-| `append(position, data)` | 追加数据 |
+| `append(position, data)` | 一次提交一个点的所有字段 |
+| `append_many(rows, *, batch_size=512, max_bytes=16777216)` | 分批提交，返回点数 |
 | `flush()` | 刷新到磁盘 |
 | `tags` | 标签列表 |
 | `add_tag(tag)` | 添加标签 |
@@ -1370,10 +1498,12 @@ except Exception as e:
 | 方法 | 说明 |
 |------|------|
 | `iter()` | 迭代数据点 |
+| `iter_blocks()` | 按顺序迭代扫描块的绝对起点和样本 |
 | `value()` | 获取所有值 |
 | `positions()` | 获取所有位置 |
 | `items()` | 获取位置和值 |
-| `toarray()` | 转换为 numpy 数组 |
+| `at(position)` | 读取指定扫描位置的最后一条记录 |
+| `toarray(masked=False)` | 转为密集数组，可用掩码标出未测点 |
 | `__getitem__()` | 切片访问 |
 | `set_array(data, pattern)` | 设置独立数组（pattern 为可选生成模式） |
 
@@ -1388,7 +1518,7 @@ except Exception as e:
 | `document_add_tags(id, tags)` | 为远程文档添加标签 |
 | `document_remove_tags(id, tags)` | 移除远程文档标签 |
 | `document_set_tags(id, tags)` | 设置远程文档标签 |
-| `create_dataset(name, description, config, script, tags)` | 在远程服务器创建数据集 |
+| `create_dataset(name, description, config, script, tags, *, machine, sample)` | 在远程服务器创建数据集 |
 | `get_dataset(id)` | 获取远程数据集代理 |
 | `query_datasets(**filters)` | 查询远程数据集 |
 | `count_datasets(**filters)` | 计数远程数据集 |
@@ -1418,6 +1548,7 @@ except Exception as e:
 | `keys()` | 获取数组键列表 |
 | `get_info()` | 获取数据集信息 |
 | `get_array(key)` | 获取数组代理 |
+| `append_many(rows, *, batch_size=512, max_bytes=16777216)` | 分组发送，返回已确认的点数 |
 | `add_tag(tag)` | 添加标签到远程数据集 |
 | `remove_tag(tag)` | 从远程数据集移除标签 |
 | `set_tags(tags)` | 设置远程数据集标签 |
@@ -1426,6 +1557,7 @@ except Exception as e:
 
 | 属性/方法 | 说明 |
 |------|------|
+| `at(position)` | 远程按扫描位置读取一个样本 |
 | `getitem(index)` | 通过索引获取单个元素 |
 | `__getitem__(slice)` | 支持 NumPy 风格切片访问（服务端切片，只传输所需数据） |
 | `iter(start, count)` | 迭代数据点（分页） |
@@ -1442,6 +1574,8 @@ except Exception as e:
 | `meta` | 元数据字典 |
 | `ctime` | 创建时间 |
 | `atime` | 访问时间 |
+| `ref_count` | 引用此附件的不同 Dataset / Document 数量 |
+| `thumbnail()` | PNG 缩略图字节或 None |
 | `read()` | 读取附件数据（返回 bytes） |
 | `save_to_file(path)` | 保存附件到文件系统 |
 | `delete()` | 删除附件（仅当无引用时） |
@@ -1461,7 +1595,7 @@ except Exception as e:
 |------|------|
 | `render_markdown(content, context)` | 渲染 Markdown，替换 attachment:// 为数据 URL |
 | `render_html(content, context)` | 转换为 HTML，嵌入附件 |
-| `get_attachment_url(id, format)` | 获取附件 URL（data/path/link） |
+| `get_attachment_url(id, format)` | 获取附件 URL（data/thumbnail/path/link） |
 | `extract_attachments(content)` | 提取内容中的所有附件 ID |
 | `get_attachment_info(id)` | 获取附件元数据 |
 | `render_attachment_list(ids, format)` | 渲染附件列表 |

@@ -123,6 +123,7 @@ class Storage(ABC):
         config: Optional[dict] = None,
         script: Optional[str] = None,
         tags: Optional[List[str]] = None,
+        *, machine: Optional[str] = None, sample: Optional[str] = None,
     ) -> "DatasetRef":
         """Create a new dataset.
 
@@ -162,6 +163,7 @@ class Storage(ABC):
         after: Optional["datetime"] = None,
         offset: int = 0,
         limit: int = 100,
+        *, machine: Optional[str] = None, sample: Optional[str] = None,
     ) -> Iterator["DatasetRef"]:
         """Query datasets with filters.
 
@@ -179,12 +181,13 @@ class Storage(ABC):
         pass
 
     @abstractmethod
-    def count_datasets(
+    def count_datasets(  # pylint: disable=too-many-arguments
         self,
         name: Optional[str] = None,
         tags: Optional[List[str]] = None,
         before: Optional["datetime"] = None,
         after: Optional["datetime"] = None,
+        *, machine: Optional[str] = None, sample: Optional[str] = None,
     ) -> int:
         """Count datasets matching filters.
 

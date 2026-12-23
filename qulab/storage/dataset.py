@@ -7,13 +7,21 @@ remains in dataset.py for backward compatibility.
 from __future__ import annotations
 
 from datetime import datetime
+from threading import RLock
+from pathlib import Path
+from uuid import uuid4
 from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
 
+from . import _assets, _records
+from .array import Array
+from .array_utils import lossless_pattern
+from .models.base import reserve_writer, utcnow
+
 if TYPE_CHECKING:
-    from .array import Array
     from .attachment import AttachmentRef
+    from .document import Document
     from .local import DatasetRef, LocalStorage
 
 
@@ -33,6 +41,7 @@ class Dataset:
         self.id = id
         self.storage = storage
         self.name = name
+        self.machine = self.sample = self.owner_run = None
         self._description: Optional[dict] = None
         self._arrays: dict[str, "Array"] = {}
         # Config and script caches (lazy loaded)
@@ -50,6 +59,7 @@ class Dataset:
         self._atime: Optional[datetime] = None
         # Attributes cache for scalar metadata
         self._attrs: Optional[dict] = None
+        self.write_lock = RLock()
 
     @property
     def attrs(self) -> dict:
@@ -76,25 +86,16 @@ class Dataset:
             key: Attribute name
             value: Attribute value (must be JSON serializable)
         """
-        from .models import Dataset as DatasetModel
-
         with self.storage._get_session() as session:
-            ds_model = session.get(DatasetModel, self.id)
-            if ds_model is None:
-                raise KeyError(f"Dataset {self.id} not found")
+            ds_model = _records.lock_dataset(session, self.id, self.ctime)
 
-            # Initialize attrs if None
-            if ds_model.attrs is None:
-                ds_model.attrs = {}
-
-            ds_model.attrs[key] = value
-            ds_model.mtime = datetime.now()
+            # SQLAlchemy JSON values require assignment to mark a change.
+            attrs = dict(ds_model.attrs or {})
+            attrs[key] = value
+            ds_model.attrs = attrs
+            ds_model.mtime = utcnow()
             session.commit()
-
-            # Update cache
-            if self._attrs is None:
-                self._attrs = {}
-            self._attrs[key] = value
+            self._attrs = attrs
 
     def __repr__(self) -> str:
         return f"Dataset(id={self.id}, name={self.name!r}, arrays={self.keys()})"
@@ -110,6 +111,7 @@ class Dataset:
         tags: Optional[list[str]] = None,
         content: Optional[str] = None,
         content_type: str = "text/markdown",
+        *, machine: Optional[str] = None, sample: Optional[str] = None,
     ) -> "DatasetRef":
         """Create a new dataset in storage.
 
@@ -132,8 +134,11 @@ class Dataset:
         from .models import (get_or_create_config, get_or_create_script,
                              get_or_create_tag)
 
+        storage.require_write()
         with storage._get_session() as session:
-            ds = DatasetModel(name=name, description=description)
+            if config is not None or script is not None or content is not None:
+                reserve_writer(session)
+            ds = DatasetModel(name=name, description=description, machine=machine, sample=sample)
 
             # Handle config if provided
             if config is not None:
@@ -160,6 +165,8 @@ class Dataset:
 
             session.add(ds)
             session.flush()  # Flush to get the dataset ID
+            if content:
+                _assets.mentions(session, "dataset", ds.id, content)
 
             # Add tags
             if tags:
@@ -168,7 +175,7 @@ class Dataset:
                     ds.tags.append(tag)
 
             session.commit()
-            return DatasetRef(ds.id, storage, name=name)
+            return DatasetRef(ds.id, storage, name=name, machine=machine, sample=sample)
 
     @classmethod
     def load(cls, storage: "LocalStorage", id: int) -> "Dataset":
@@ -184,7 +191,6 @@ class Dataset:
         Raises:
             KeyError: If dataset not found
         """
-        from datetime import datetime
 
         from .models import Dataset as DatasetModel
 
@@ -193,11 +199,12 @@ class Dataset:
             if ds_model is None:
                 raise KeyError(f"Dataset {id} not found")
 
-            # Update access time
-            ds_model.atime = datetime.now()
-            session.commit()
+            if storage.track_access:
+                ds_model.atime = utcnow()
 
             ds = cls(ds_model.id, storage, ds_model.name)
+            ds.machine, ds.sample = ds_model.machine, ds_model.sample
+            ds.owner_run = ds_model.owner_run
             ds._description = ds_model.description
 
             # Store config/script hash references for lazy loading
@@ -214,6 +221,8 @@ class Dataset:
             ds._ctime = ds_model.ctime
             ds._mtime = ds_model.mtime
             ds._atime = ds_model.atime
+            if storage.track_access:
+                session.commit()
 
             return ds
 
@@ -221,7 +230,6 @@ class Dataset:
     def description(self) -> dict:
         """Get dataset description."""
         if self._description is None:
-            from datetime import datetime
 
             from .models import Dataset as DatasetModel
 
@@ -229,8 +237,9 @@ class Dataset:
                 ds_model = session.get(DatasetModel, self.id)
                 if ds_model:
                     self._description = ds_model.description
-                    ds_model.atime = datetime.now()
-                    session.commit()
+                    if self.storage.track_access:
+                        ds_model.atime = utcnow()
+                        session.commit()
         return self._description or {}
 
     @property
@@ -299,21 +308,19 @@ class Dataset:
             content_type: MIME type for content
         """
         from .chunk import save_chunk
-        from .models import Dataset as DatasetModel
 
+        self.storage.require_write()
         content_bytes = content.encode("utf-8")
-        chunk_path, _ = save_chunk(content_bytes, base_path=self.storage.base_path)
-
         with self.storage._get_session() as session:
-            ds_model = session.get(DatasetModel, self.id)
-            if ds_model is None:
-                raise KeyError(f"Dataset {self.id} not found")
-
+            ds_model = _records.lock_dataset(session, self.id, self.ctime)
+            chunk_path, _ = save_chunk(content_bytes, base_path=self.storage.base_path)
+            _assets.mentions(session, "dataset", self.id, content)
             ds_model.content_hash = chunk_path.name
             ds_model.content_type = content_type
-            ds_model.mtime = datetime.now()
+            ds_model.mtime = utcnow()
             session.commit()
 
+            _assets.collect(self.storage)
             # Update cache
             self._content = content
             self._content_hash = chunk_path.name
@@ -368,9 +375,8 @@ class Dataset:
         from .models import Array as ArrayModel
 
         with self.storage._get_session() as session:
-            arrays = (session.query(ArrayModel).filter_by(
-                dataset_id=self.id).all())
-            return [a.name for a in arrays]
+            query = session.query(ArrayModel.name).filter_by(dataset_id=self.id)
+            return [name for name, in query.order_by(ArrayModel.id)]
 
     def get_array(self, key: str) -> "Array":
         """Get an array by key.
@@ -385,7 +391,6 @@ class Dataset:
             KeyError: If array not found
         """
         if key not in self._arrays:
-            from .array import Array
             from .models import Array as ArrayModel
 
             with self.storage._get_session() as session:
@@ -406,6 +411,7 @@ class Dataset:
                     pattern=arr_model.pattern,
                     storage_type=arr_model.storage_type or "data",
                 )
+                self._arrays[key].bind(self, arr_model.id, arr_model.committed_end)
 
         return self._arrays[key]
 
@@ -419,37 +425,24 @@ class Dataset:
         Returns:
             Array instance
         """
-        from .array import Array
         from .models import Array as ArrayModel
 
-        # Check if array already exists
-        with self.storage._get_session() as session:
-            existing = (session.query(ArrayModel).filter_by(dataset_id=self.id,
-                                                            name=key).first())
-            if existing:
-                raise ValueError(
-                    f"Array {key} already exists in dataset {self.id}")
-
-        # Create the array
-        arr = Array.create(self.storage, self.id, key, inner_shape)
-
-        # Save to database
-        with self.storage._get_session() as session:
-            arr_model = ArrayModel(
-                dataset_id=self.id,
-                name=key,
-                file_path=str(
-                    arr.file.relative_to(self.storage.datasets_path /
-                                         str(self.id))),
-                inner_shape=list(inner_shape),
-                lu=[],
-                rd=[],
-            )
-            session.add(arr_model)
+        with self.write_lock, self.storage._get_session() as session:
+            _records.lock_dataset(session, self.id, self.ctime)
+            if session.query(ArrayModel.id).filter_by(dataset_id=self.id, name=key).first():
+                raise ValueError(f"Array {key} already exists in dataset {self.id}")
+            path = self.new_array_path()
+            model = ArrayModel(dataset_id=self.id, name=key, file_path=str(path),
+                               inner_shape=list(inner_shape), lu=[], rd=[], storage_type="indexed")
+            session.add(model)
+            session.flush()
+            uid = model.id
             session.commit()
-
-        self._arrays[key] = arr
-        return arr
+            arr = Array.load(self.storage, self.id, key, path, (), (), inner_shape,
+                             storage_type="indexed")
+            arr.bind(self, uid, 0)
+            self._arrays[key] = arr
+            return arr
 
     def set_array(self, key: str, data: np.ndarray):
         """Set an independent array with intelligent pattern detection.
@@ -468,114 +461,70 @@ class Dataset:
         Raises:
             ValueError: If array with this key already exists
         """
-        import numpy as np
-        from .array import Array
-        from .array_utils import detect_array_pattern
         from .models import Array as ArrayModel
 
         data = np.asarray(data)
 
-        # Check if array already exists
-        with self.storage._get_session() as session:
-            existing = (session.query(ArrayModel).filter_by(
-                dataset_id=self.id, name=key).first())
-            if existing:
-                raise ValueError(
-                    f"Array {key} already exists in dataset {self.id}")
-
-        # Detect generation pattern
-        pattern = detect_array_pattern(data)
-
-        # Create array with appropriate shape
-        arr = Array.create(self.storage, self.id, key, inner_shape=data.shape)
-        arr.set_array(data, pattern=pattern)
-
-        # Save to database
-        with self.storage._get_session() as session:
-            arr_model = ArrayModel(
-                dataset_id=self.id,
-                name=key,
-                file_path=str(
-                    arr.file.relative_to(self.storage.datasets_path /
-                                         str(self.id))),
-                inner_shape=list(data.shape),
-                lu=[],
-                rd=[],
-                pattern=pattern,
-                storage_type="pattern" if pattern else "data",
+        # Validate a candidate outside the SQLite writer lock.
+        pattern = lossless_pattern(data)
+        with self.write_lock, self.storage._get_session() as session:
+            _records.lock_dataset(session, self.id, self.ctime)
+            if session.query(ArrayModel.id).filter_by(dataset_id=self.id, name=key).first():
+                raise ValueError(f"Array {key} already exists in dataset {self.id}")
+            if pattern is None and data.dtype.kind in "biufc" and not data.dtype.metadata:
+                _records.store_fixed(session, self, key, data)
+                session.commit()
+                return
+            arr = Array.create(self.storage, self.id, key, inner_shape=data.shape)
+            arr.set_array(data, pattern=pattern)
+            kind = "pattern" if pattern else ("data" if data.ndim else "fixed")
+            model = ArrayModel(
+                dataset_id=self.id, name=key,
+                file_path=str(arr.file.relative_to(self.storage.datasets_path / str(self.id))),
+                inner_shape=list(data.shape), lu=[], rd=[], pattern=pattern, storage_type=kind,
             )
-            session.add(arr_model)
+            session.add(model)
             session.commit()
+            arr.bind(self, None, None)
+            self._arrays[key] = arr
 
-        self._arrays[key] = arr
+    def new_array_path(self) -> Path:
+        """Allocate an independent filename, unrelated to the user-provided key."""
+        self.storage.require_write()
+        key = uuid4().hex
+        path = Path(key[:2]) / key[2:4] / key[4:6] / key[6:]
+        (self.storage.datasets_path / str(self.id) / path.parent).mkdir(parents=True, exist_ok=True)
+        return path
+
+    def publish_arrays(self, updates, mtime):
+        """Update cached handles in place after the writer has committed."""
+
+        for name, (uid, path, bounds) in updates.items():
+            if name not in self._arrays:
+                self._arrays[name] = Array.load(self.storage, self.id, name, path, (), (), ())
+                self._arrays[name].bind(self, uid, 0)
+            self._arrays[name].publish(uid, bounds)
+        self._mtime = mtime
 
     def append(self, position: tuple, data: dict[str, Any]):
-        """Append data at a position.
+        """Commit every field of one scan point together."""
+        self.append_many(((position, data),))
 
-        This is compatible with the original Record.append method.
-
-        Args:
-            position: Position tuple (level, step, pos, ...) or similar
-            data: Dictionary of key -> value pairs
-        """
-        for key, value in data.items():
-            if key not in self._arrays:
-                # Auto-create array if needed
-                import numpy as np
-
-                inner_shape = np.asarray(value).shape if hasattr(
-                    value, "shape") else ()
-                try:
-                    self._arrays[key] = self.create_array(key, inner_shape)
-                except ValueError:
-                    # Array already exists, load it
-                    self._arrays[key] = self.get_array(key)
-
-            arr = self._arrays[key]
-            arr.append(position, value)
-
-            # Update database bounds
-            from .models import Array as ArrayModel
-
-            with self.storage._get_session() as session:
-                arr_model = (session.query(ArrayModel).filter_by(
-                    dataset_id=self.id, name=key).first())
-                if arr_model:
-                    arr_model.lu = list(arr.lu)
-                    arr_model.rd = list(arr.rd)
-                    session.commit()
+    def append_many(self, rows, *, batch_size=512, max_bytes=16 * 1024 * 1024) -> int:
+        """Commit bounded batches of (position, mapping) pairs, returning point count."""
+        return _records.append_many(self, rows, batch_size, max_bytes)
 
     def flush(self):
-        """Flush all arrays to disk."""
-        for arr in self._arrays.values():
-            arr.flush()
+        """Flush any standalone legacy buffers. Dataset appends are already committed."""
+        with self.write_lock:
+            for arr in self._arrays.values():
+                arr.flush()
 
     def delete(self):
-        """Delete this dataset and all its arrays."""
-        from .models import Dataset as DatasetModel
-        from .models.config import decrement_config_ref
-        from .models.script import decrement_script_ref
-
-        # Delete array files
-        for key in self.keys():
-            try:
-                arr = self.get_array(key)
-                arr.delete()
-            except KeyError:
-                pass
-
-        # Delete from database
-        with self.storage._get_session() as session:
-            ds = session.get(DatasetModel, self.id)
-            if ds:
-                # Decrement config ref count
-                if ds.config_id:
-                    decrement_config_ref(session, ds.config_id)
-                # Decrement script ref count
-                if ds.script_id:
-                    decrement_script_ref(session, ds.script_id)
-                session.delete(ds)
-                session.commit()
+        """Retire metadata transactionally before cleaning up array files."""
+        with self.write_lock:
+            _records.delete_dataset(self.storage, self.id, self.ctime)
+            self._arrays.clear()
 
     def get_documents(self) -> list["Document"]:
         """Get all documents derived from this dataset.
@@ -677,12 +626,8 @@ class Dataset:
             attachment_id: Attachment ID to add
         """
         from .models import Attachment as AttachmentModel
-        from .models import Dataset as DatasetModel
-
         with self.storage._get_session() as session:
-            ds_model = session.get(DatasetModel, self.id)
-            if ds_model is None:
-                raise KeyError(f"Dataset {self.id} not found")
+            ds_model = _records.lock_dataset(session, self.id, self.ctime)
 
             att_model = session.get(AttachmentModel, attachment_id)
             if att_model is None:
@@ -699,12 +644,8 @@ class Dataset:
             attachment_id: Attachment ID to remove
         """
         from .models import Attachment as AttachmentModel
-        from .models import Dataset as DatasetModel
-
         with self.storage._get_session() as session:
-            ds_model = session.get(DatasetModel, self.id)
-            if ds_model is None:
-                raise KeyError(f"Dataset {self.id} not found")
+            ds_model = _records.lock_dataset(session, self.id, self.ctime)
 
             att_model = session.get(AttachmentModel, attachment_id)
             if att_model is None:
@@ -713,6 +654,7 @@ class Dataset:
             if att_model in ds_model.attachments:
                 ds_model.attachments.remove(att_model)
                 session.commit()
+                _assets.collect(self.storage)
 
     def get_attachments(self) -> list["AttachmentRef"]:
         """Get all attachments associated with this dataset.
@@ -738,6 +680,9 @@ class Dataset:
         return {
             "id": self.id,
             "name": self.name,
+            "machine": self.machine,
+            "sample": self.sample,
+            "owner_run": self.owner_run,
             "description": self.description,
             "keys": self.keys(),
             "tags": self.tags,

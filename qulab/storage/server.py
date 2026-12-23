@@ -7,8 +7,7 @@ from typing import Any, Optional
 import zmq
 from loguru import logger
 
-from qulab.sys.rpc.zmq_socket import ZMQContextManager
-
+from ._zmq import ZMQContextManager
 from .local import LocalStorage
 
 
@@ -178,9 +177,13 @@ class StorageServer:
         config: Optional[dict] = None,
         script: Optional[str] = None,
         tags: Optional[list] = None,
+        *, machine: Optional[str] = None, sample: Optional[str] = None,
     ) -> int:
         """Create a new dataset."""
-        ref = self.storage.create_dataset(name, description, config=config, script=script, tags=tags)
+        ref = self.storage.create_dataset(
+            name, description, config=config, script=script, tags=tags,
+            machine=machine, sample=sample,
+        )
         return ref.id
 
     async def handle_dataset_get(self, id: int) -> dict:
@@ -196,6 +199,7 @@ class StorageServer:
         after: Optional[str] = None,
         offset: int = 0,
         limit: int = 100,
+        *, machine: Optional[str] = None, sample: Optional[str] = None,
     ) -> tuple:
         """Query datasets."""
         from datetime import datetime
@@ -204,7 +208,7 @@ class StorageServer:
         after_dt = datetime.fromisoformat(after) if after else None
 
         total = self.storage.count_datasets(
-            name=name, tags=tags, before=before_dt, after=after_dt
+            name=name, tags=tags, before=before_dt, after=after_dt, machine=machine, sample=sample
         )
         results = list(
             self.storage.query_datasets(
@@ -213,17 +217,21 @@ class StorageServer:
                 before=before_dt,
                 after=after_dt,
                 offset=offset,
-                limit=limit,
+                limit=limit, machine=machine, sample=sample,
             )
         )
-        return total, [{"id": r.id, "name": r.name} for r in results]
+        return total, [
+            {"id": r.id, "name": r.name, "machine": r.machine, "sample": r.sample}
+            for r in results
+        ]
 
-    async def handle_dataset_count(
+    async def handle_dataset_count(  # pylint: disable=too-many-arguments
         self,
         name: Optional[str] = None,
         tags: Optional[list] = None,
         before: Optional[str] = None,
         after: Optional[str] = None,
+        *, machine: Optional[str] = None, sample: Optional[str] = None,
     ) -> int:
         """Count datasets."""
         from datetime import datetime
@@ -232,7 +240,7 @@ class StorageServer:
         after_dt = datetime.fromisoformat(after) if after else None
 
         return self.storage.count_datasets(
-            name=name, tags=tags, before=before_dt, after=after_dt
+            name=name, tags=tags, before=before_dt, after=after_dt, machine=machine, sample=sample
         )
 
     async def handle_dataset_append(
@@ -243,6 +251,13 @@ class StorageServer:
         ds.append(position, data)
         ds.flush()
         return True
+
+    async def handle_dataset_append_many(
+        self, dataset_id: int, rows: list, max_bytes: int
+    ) -> int:
+        """Perform the same bounded transactions as a local batch."""
+        ds = self.storage.get_dataset(dataset_id)
+        return ds.append_many(rows, batch_size=len(rows), max_bytes=max_bytes)
 
     async def handle_dataset_delete(self, id: int) -> bool:
         """Delete a dataset."""
@@ -268,6 +283,11 @@ class StorageServer:
         return True
 
     # Array handlers
+    async def handle_array_at(self, dataset_id: int, key: str, position: tuple) -> dict:
+        """Resolve a scan position without serializing the entire grid."""
+        array = self.storage.get_dataset(dataset_id).get_array(key)
+        return {"value": array.at(position)}
+
     async def handle_array_getitem(
         self, dataset_id: int, key: str, index: tuple
     ) -> Any:
@@ -362,18 +382,17 @@ class StorageServer:
         ) as sock:
             while self._running:
                 try:
-                    # Use asyncio.wait_for to allow checking _running periodically
-                    identity, msg = await asyncio.wait_for(
-                        sock.recv_multipart(), timeout=1.0
-                    )
+                    # Timing out a poll leaves any arriving request queued. Cancelling
+                    # an in-flight recv can discard an already delivered request.
+                    if not await sock.poll(timeout=1000, flags=zmq.POLLIN):
+                        continue
+                    identity, msg = await sock.recv_multipart()
                     message = pickle.loads(msg)
                     response = await self.handle(message)
                     await sock.send_multipart(
                         [identity, pickle.dumps(response)]
                     )
-                except asyncio.TimeoutError:
-                    continue
-                except Exception as e:
+                except Exception:
                     logger.exception("Error in server loop")
 
     def stop(self):

@@ -1,16 +1,16 @@
 """RemoteStorage implementation - ZMQ client for remote storage access."""
 
+from copy import deepcopy
+from itertools import islice
 from typing import TYPE_CHECKING, Any, Iterator, List, Optional
 
 import zmq
 
+from ._zmq import ZMQContextManager
 from .base import Storage
 
 if TYPE_CHECKING:
     from datetime import datetime
-
-    from .dataset import Dataset
-    from .document import Document
 
 
 class RemoteStorage(Storage):
@@ -48,8 +48,6 @@ class RemoteStorage(Storage):
         Returns:
             Response from the server
         """
-        from qulab.sys.rpc.zmq_socket import ZMQContextManager
-
         with ZMQContextManager(
             zmq.DEALER,
             connect=self.server_address,
@@ -58,6 +56,13 @@ class RemoteStorage(Storage):
         ) as sock:
             sock.send_pyobj({"method": method, **kwargs})
             return sock.recv_pyobj()
+
+    def request(self, method: str, **params):
+        """Raise a clear error for rejected or unconfirmed storage operations."""
+        response = self._call(method, **params)
+        if isinstance(response, dict) and set(response) == {"error"}:
+            raise RuntimeError(response["error"])
+        return response
 
     # Document API
     def create_document(
@@ -136,6 +141,7 @@ class RemoteStorage(Storage):
         config: Optional[dict] = None,
         script: Optional[str] = None,
         tags: Optional[List[str]] = None,
+        *, machine: Optional[str] = None, sample: Optional[str] = None,
     ) -> "RemoteDatasetRef":
         """Create a new dataset on the remote server."""
         ds_id = self._call(
@@ -144,9 +150,9 @@ class RemoteStorage(Storage):
             description=description,
             config=config,
             script=script,
-            tags=tags,
+            tags=tags, machine=machine, sample=sample,
         )
-        return RemoteDatasetRef(ds_id, self, name=name)
+        return RemoteDatasetRef(ds_id, self, name=name, machine=machine, sample=sample)
 
     def get_dataset(self, id: int) -> "RemoteDataset":
         """Get a dataset from the remote server."""
@@ -160,12 +166,13 @@ class RemoteStorage(Storage):
         after: Optional["datetime"] = None,
         offset: int = 0,
         limit: int = 100,
+        *, machine: Optional[str] = None, sample: Optional[str] = None,
     ) -> Iterator["RemoteDatasetRef"]:
         """Query datasets on the remote server."""
         result = self._call(
             "dataset_query",
             name=name,
-            tags=tags,
+            tags=tags, machine=machine, sample=sample,
             before=before,
             after=after,
             offset=offset,
@@ -173,20 +180,21 @@ class RemoteStorage(Storage):
         )
         total, results = result
         for r in results:
-            yield RemoteDatasetRef(r["id"], self, name=r.get("name", ""))
+            yield RemoteDatasetRef(storage=self, **r)
 
-    def count_datasets(
+    def count_datasets(  # pylint: disable=too-many-arguments
         self,
         name: Optional[str] = None,
         tags: Optional[List[str]] = None,
         before: Optional["datetime"] = None,
         after: Optional["datetime"] = None,
+        *, machine: Optional[str] = None, sample: Optional[str] = None,
     ) -> int:
         """Count datasets on the remote server."""
         return self._call(
             "dataset_count",
             name=name,
-            tags=tags,
+            tags=tags, machine=machine, sample=sample,
             before=before,
             after=after,
         )
@@ -318,7 +326,10 @@ class RemoteDocument:
 class RemoteDatasetRef:
     """Reference to a remote dataset."""
 
-    def __init__(self, id: int, storage: RemoteStorage, name: str = ""):
+    def __init__(  # pylint: disable=too-many-arguments
+        self, id: int, storage: RemoteStorage, name: str = "", *, machine=None, sample=None
+    ):
+        self.machine, self.sample = machine, sample
         self.id = id
         self.storage = storage
         self.name = name
@@ -353,6 +364,21 @@ class RemoteDataset:
         """Get dataset information."""
         return self._get_info()
 
+    @property
+    def machine(self):
+        """Acquisition machine identifier, if recorded."""
+        return self.get_info().get("machine")
+
+    @property
+    def sample(self):
+        """Physical sample identifier, if recorded."""
+        return self.get_info().get("sample")
+
+    @property
+    def owner_run(self):
+        """Linked experiment run ID, if any."""
+        return self.get_info().get("owner_run")
+
     def keys(self) -> list[str]:
         """Get array keys."""
         info = self.get_info()
@@ -360,12 +386,27 @@ class RemoteDataset:
 
     def append(self, position: tuple, data: dict[str, Any]) -> bool:
         """Append data to the dataset."""
-        result = self.storage._call(
+        result = self.storage.request(
             "dataset_append", id=self.id, position=position, data=data
         )
         # Clear cached info since append may create new arrays
         self._info = None
         return result
+
+    def append_many(self, rows, *, batch_size=512, max_bytes=16 * 1024 * 1024) -> int:
+        """Send bounded groups of points without reusing mutable input buffers."""
+        if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
+            raise ValueError("Expected positive batch size")
+        source = (deepcopy(row) for row in rows)
+        total = 0
+        while batch := list(islice(source, batch_size)):
+            self._info = None
+            count = self.storage.request("dataset_append_many", dataset_id=self.id, rows=batch,
+                                       max_bytes=max_bytes)
+            if count != len(batch):
+                raise RuntimeError(f"Batch commit was not confirmed: {count!r}")
+            total += count
+        return total
 
     def get_array(self, key: str) -> "RemoteArray":
         """Get a remote array proxy."""
@@ -416,6 +457,12 @@ class RemoteArray:
             key=self.key,
             index=index,
         )
+
+    def at(self, position: tuple):
+        """Read one logical scan position on the server."""
+        result = self.storage.request("array_at", dataset_id=self.dataset_id,
+                                    key=self.key, position=position)
+        return result["value"]
 
     def __getitem__(self, slice_tuple):
         """Support NumPy-style slicing.

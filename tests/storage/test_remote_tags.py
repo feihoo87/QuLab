@@ -1,112 +1,35 @@
 """Tests for RemoteStorage tag editing functionality."""
 
-import asyncio
 import os
 import socket
-import tempfile
-import threading
-import time
-from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-import zmq
 
-# Skip these tests if RUN_REMOTE_TESTS is not set (due to ZMQ port binding issues in concurrent test runs)
+from qulab.storage.remote import RemoteStorage
+from qulab.storage.server import StorageServer
+
 pytestmark = pytest.mark.skipif(
     os.environ.get("RUN_REMOTE_TESTS") != "1",
     reason="Remote tests skipped by default. Set RUN_REMOTE_TESTS=1 to run."
 )
 
-from qulab.storage.local import LocalStorage
-from qulab.storage.remote import RemoteStorage
-from qulab.storage.server import StorageServer
-from qulab.sys.rpc.zmq_socket import ZMQContextManager
 
+@pytest.fixture
+def remote_storage(local_storage):
+    """Exercise the production receive loop against an isolated SQLite store."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
 
-class ServerRunner:
-    """Helper class to run storage server in background."""
-
-    _lock = threading.Lock()
-    _base_port = 35000
-    _port_counter = 0
-
-    def __init__(self, storage: LocalStorage, port: int):
-        self.storage = storage
-        self.port = port
-        self._running = False
-        self._thread = None
-        self._loop = None
-
-    @classmethod
-    def get_free_port(cls):
-        """Get a unique port using sequential allocation with locking."""
-        with cls._lock:
-            cls._port_counter += 1
-            return cls._base_port + cls._port_counter
-
-    def start(self):
-        """Start the server in a background thread."""
-        self._running = True
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-        # Wait for server to be ready
-        time.sleep(0.2)
-
-    def stop(self):
-        """Stop the server."""
-        self._running = False
-        if self._thread:
-            self._thread.join(timeout=3.0)
-
-    def _run(self):
-        """Server main loop."""
-        self._loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self._loop)
+    server = StorageServer(local_storage, host="127.0.0.1", port=port)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        task = worker.submit(server.run_sync)
         try:
-            self._loop.run_until_complete(self._serve())
+            yield RemoteStorage(server.address, timeout=10.0)
         finally:
-            self._loop.close()
-
-    async def _serve(self):
-        """Serve requests."""
-        server = StorageServer(self.storage, host="127.0.0.1", port=self.port)
-
-        async with ZMQContextManager(zmq.ROUTER, bind=f"tcp://127.0.0.1:{self.port}") as sock:
-            while self._running:
-                try:
-                    identity, msg = await asyncio.wait_for(
-                        sock.recv_multipart(), timeout=0.05
-                    )
-                    import pickle
-                    message = pickle.loads(msg)
-                    response = await server.handle(message)
-                    await sock.send_multipart(
-                        [identity, pickle.dumps(response)]
-                    )
-                except asyncio.TimeoutError:
-                    continue
-                except Exception:
-                    continue
-
-
-@pytest.fixture(scope="function")
-def remote_storage():
-    """Create a RemoteStorage connected to a test server."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        storage = LocalStorage(base_path=tmpdir)
-        port = ServerRunner.get_free_port()
-
-        runner = ServerRunner(storage, port)
-        runner.start()
-
-        # Add small delay to ensure server is fully ready
-        time.sleep(0.1)
-
-        try:
-            remote = RemoteStorage(f"tcp://127.0.0.1:{port}", timeout=10.0)
-            yield remote
-        finally:
-            runner.stop()
+            server.stop()
+            task.result(timeout=3)
 
 
 class TestRemoteDocumentTags:
@@ -396,3 +319,15 @@ class TestRemoteDatasetTags:
         result_ids = {r.id for r in results}
         assert ds1.id in result_ids
         assert ds2.id in result_ids
+
+
+def test_remote_dataset_origin(remote_storage):  # pylint: disable=redefined-outer-name
+    """Both the lightweight listing and detailed fetch preserve acquisition identifiers."""
+    ref = remote_storage.create_dataset("probe", {}, machine="rig2", sample="A")
+    remote_storage.create_dataset("probe", {}, machine="rig1", sample="A")
+    assert remote_storage.count_datasets(sample="A") == 2
+    assert remote_storage.count_datasets(sample="A", machine="rig1") == 1
+    match, = remote_storage.query_datasets(machine="rig2", sample="A")
+    assert match.id == ref.id and match.machine == "rig2" and match.sample == "A"
+    ds = match.get()
+    assert ds.machine == "rig2" and ds.sample == "A" and ds.owner_run is None

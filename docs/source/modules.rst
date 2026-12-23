@@ -2,7 +2,7 @@ QuLab API
 =========
 .. automodule:: qulab
 
-The best place to start is the examples folder before diving into the API.
+从下列模块索引查找用法和接口。
 
 .. toctree::
    :maxdepth: 4

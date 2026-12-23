@@ -4,18 +4,12 @@ Attachments can be associated with multiple Datasets and Documents.
 Supports images, PDFs, videos, and any other file types.
 """
 
-from datetime import datetime
-from typing import TYPE_CHECKING, List, Optional
+from typing import Optional
 
 from sqlalchemy import Column, DateTime, ForeignKey, Integer, JSON, String, Table
 from sqlalchemy.orm import Session, relationship
 
 from .base import Base, utcnow
-
-if TYPE_CHECKING:
-    from .dataset import Dataset
-    from .document import Document
-
 
 # Dataset-Attachment association table
 # An Attachment can be associated with multiple Datasets
@@ -47,6 +41,8 @@ class Attachment(Base):
     """
 
     __tablename__ = "attachments"
+    __table_args__ = {"sqlite_autoincrement": True}
+    thumbnail_hash = Column(String(40), nullable=True)
 
     id = Column(Integer, primary_key=True)
     name = Column(String, nullable=False)  # Original filename

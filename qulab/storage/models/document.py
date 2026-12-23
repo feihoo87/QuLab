@@ -119,6 +119,7 @@ def query_documents(
     after: datetime | None = None,
     offset: int = 0,
     limit: int = 100,
+    *, references_only: bool = False,
 ) -> list[Document]:
     """Query documents with filters.
 
@@ -136,10 +137,12 @@ def query_documents(
         List of Document instances matching the filters
     """
     query = session.query(Document)
+    if references_only:
+        query = query.with_entities(Document.id, Document.name)
 
     if name is not None:
         if name.endswith("*"):
-            query = query.filter(Document.name.like(name[:-1] + "%"))
+            query = query.filter(Document.name.startswith(name[:-1], autoescape=True))
         else:
             query = query.filter(Document.name == name)
 
@@ -158,7 +161,7 @@ def query_documents(
         for tag_name in tags:
             query = query.filter(Document.tags.any(Tag.name == tag_name))
 
-    query = query.order_by(Document.ctime.desc())
+    query = query.order_by(Document.ctime.desc(), Document.id.desc())
     query = query.offset(offset).limit(limit)
 
     return query.all()
@@ -189,7 +192,7 @@ def count_documents(
 
     if name is not None:
         if name.endswith("*"):
-            query = query.filter(Document.name.like(name[:-1] + "%"))
+            query = query.filter(Document.name.startswith(name[:-1], autoescape=True))
         else:
             query = query.filter(Document.name == name)
 
@@ -234,4 +237,4 @@ def get_latest_document(
     if state is not None:
         query = query.filter(Document.state == state)
 
-    return query.order_by(Document.ctime.desc()).first()
+    return query.order_by(Document.ctime.desc(), Document.id.desc()).first()

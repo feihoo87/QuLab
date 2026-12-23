@@ -3,12 +3,16 @@
 import lzma
 import pickle
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, List, Optional
+
+from .models.base import reserve_writer
+from . import _assets
 
 if TYPE_CHECKING:
     from .attachment import AttachmentRef
-    from .local import LocalStorage
+    from .dataset import Dataset
+    from .local import DocumentRef, LocalStorage
 
 
 @dataclass
@@ -189,28 +193,20 @@ class Document:
         from .models import Document as DocumentModel
         from .models import get_or_create_script, get_or_create_tag
 
+        storage.require_write()
         # Serialize and compress data
         data_bytes = lzma.compress(pickle.dumps(data))
-        chunk_path, size = save_chunk(data_bytes, base_path=storage.base_path)
-
-        # Get hash from path - chunk_path is like Path('chunks/xx/yy/zzzz')
-        # We want just the filename (hash) part
-        chunk_hash = chunk_path.name
-
-        # Handle content if provided
-        content_hash = None
-        if content is not None:
-            content_bytes = content.encode("utf-8")
-            content_chunk_path, _ = save_chunk(content_bytes, base_path=storage.base_path)
-            content_hash = content_chunk_path.name
-
         with storage._get_session() as session:
+            reserve_writer(session)
+            chunk_path, size = save_chunk(data_bytes, base_path=storage.base_path)
+            chunk_hash = chunk_path.name
+            content_hash = (
+                save_chunk(content.encode("utf-8"), base_path=storage.base_path)[0].name
+                if content is not None else None
+            )
             # Determine version - if parent_id provided, increment parent's version
-            version = 1
-            if parent_id is not None:
-                parent = session.get(DocumentModel, parent_id)
-                if parent:
-                    version = parent.version + 1
+            parent = session.get(DocumentModel, parent_id) if parent_id is not None else None
+            version = parent.version + 1 if parent else 1
 
             # Create document model
             doc = DocumentModel(
@@ -248,9 +244,10 @@ class Document:
                     if ds:
                         doc.datasets.append(ds)
 
-            # Add attachments
+            if content:
+                _assets.mentions(session, "document", doc.id, content)
             if attachments:
-                for att_id in attachments:
+                for att_id in dict.fromkeys(attachments):
                     att = session.get(AttachmentModel, att_id)
                     if att:
                         doc.attachments.append(att)
@@ -280,14 +277,13 @@ class Document:
             if doc_model is None:
                 raise KeyError(f"Document {id} not found")
 
-            # Update access time
-            doc_model.atime = datetime.now()
-            session.commit()
+            if storage.track_access:
+                doc_model.atime = datetime.now(timezone.utc)
 
             # Get script hash if available
             script_hash = doc_model.script.script_hash if doc_model.script else None
 
-            return cls(
+            result = cls(
                 id=doc_model.id,
                 name=doc_model.name,
                 meta=doc_model.meta,
@@ -306,6 +302,9 @@ class Document:
                 _attachment_ids=[att.id for att in doc_model.attachments],
                 _storage=storage,
             )
+            if storage.track_access:
+                session.commit()
+            return result
 
     def save(self, storage: "LocalStorage") -> "DocumentRef":
         """Save this document as a new version.
@@ -321,6 +320,9 @@ class Document:
             tags=self.tags,
             parent_id=self.id,
             datasets=self.dataset_ids,
+            attachments=self.attachment_ids,
+            content=self.content,
+            content_type=self.content_type,
             script=self.script,
             **self.meta,
         )
@@ -420,6 +422,7 @@ class Document:
         from .models import Document as DocumentModel
 
         with self._storage._get_session() as session:
+            reserve_writer(session)
             doc_model = session.get(DocumentModel, self.id)
             if doc_model is None:
                 raise KeyError(f"Document {self.id} not found")
@@ -451,6 +454,7 @@ class Document:
         from .models import Document as DocumentModel
 
         with self._storage._get_session() as session:
+            reserve_writer(session)
             doc_model = session.get(DocumentModel, self.id)
             if doc_model is None:
                 raise KeyError(f"Document {self.id} not found")
@@ -462,6 +466,7 @@ class Document:
             if att_model in doc_model.attachments:
                 doc_model.attachments.remove(att_model)
                 session.commit()
+                _assets.collect(self._storage)
 
             # Update local cache
             if self._attachment_ids and attachment_id in self._attachment_ids:

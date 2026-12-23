@@ -1,18 +1,14 @@
 """Dataset and Array models - unified storage for scan data."""
 
 from datetime import datetime
-from typing import TYPE_CHECKING, List, Optional
+from typing import List, Optional
 
 from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, JSON, String
-from sqlalchemy.orm import Session, relationship
+from sqlalchemy import BigInteger, LargeBinary, Table, func, select
+from sqlalchemy.orm import Session, column_property, relationship, validates
 
 from .base import Base, utcnow
 from .tag import has_tags
-
-if TYPE_CHECKING:
-    from .attachment import Attachment
-    from .document import Document
-    from .tag import Tag
 
 
 @has_tags
@@ -32,6 +28,17 @@ class Dataset(Base):
 
     id = Column(Integer, primary_key=True)
     name = Column(String, index=True)
+    owner_run = Column(String, unique=True, nullable=True)
+    machine = Column(String, index=True, nullable=True)
+    sample = Column(String, index=True, nullable=True)
+
+    @validates("machine", "sample")
+    def validate_origin(self, key, value):
+        """Keep unknown identifiers null and reject ambiguous blanks."""
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(f"{key} must be a nonempty string or None")
+        return value
+
     description = Column(JSON, default=dict)
     attrs = Column(JSON, default=dict)  # Scalar attributes for the dataset
 
@@ -83,6 +90,24 @@ class Dataset(Base):
         self.atime = utcnow()
 
 
+# Append-only payloads remain in their original files. Only committed ranges are visible.
+records = Table(
+    "array_records", Base.metadata,
+    Column("array_id", Integer, ForeignKey("arrays.id"), primary_key=True),
+    Column("stop", BigInteger, primary_key=True),
+    Column("length", BigInteger, nullable=False),
+    Column("checksum", BigInteger, nullable=False),
+    Column("position", String),
+    Column("first_idx", BigInteger, nullable=False),
+    Column("span", Integer, nullable=False),
+    Column("layout", String, nullable=False),
+    Column("checks", LargeBinary, nullable=False),
+    Column("codec", String, nullable=False, server_default="none"),
+    Column("raw_length", BigInteger),
+    Index("ix_array_position", "array_id", "position", "first_idx", "stop"),
+)
+
+
 class Array(Base):
     """Array model - stores multidimensional array data.
 
@@ -91,6 +116,7 @@ class Array(Base):
     """
 
     __tablename__ = "arrays"
+    __table_args__ = (Index("ix_array_dataset_name", "dataset_id", "name"),)
 
     id = Column(Integer, primary_key=True)
     dataset_id = Column(Integer, ForeignKey("datasets.id"), nullable=False)
@@ -103,6 +129,11 @@ class Array(Base):
     # Pattern-based storage for independent arrays
     pattern = Column(JSON, nullable=True)  # Generation pattern (linspace, etc.)
     storage_type = Column(String, default="data")  # 'pattern' or 'data'
+
+    committed_end = column_property(
+        select(func.max(records.c.stop)).where(records.c.array_id == id)
+        .correlate_except(records).scalar_subquery()
+    )
 
     # Relationship
     dataset = relationship("Dataset", back_populates="arrays")
@@ -133,6 +164,7 @@ def query_datasets(
     after: datetime | None = None,
     offset: int = 0,
     limit: int = 100,
+    *, references_only: bool = False, machine: str | None = None, sample: str | None = None,
 ) -> list[Dataset]:
     """Query datasets with filters.
 
@@ -149,37 +181,23 @@ def query_datasets(
         List of Dataset instances matching the filters
     """
     query = session.query(Dataset)
+    if references_only:
+        query = query.with_entities(Dataset.id, Dataset.name, Dataset.machine, Dataset.sample)
 
-    if name is not None:
-        if name.endswith("*"):
-            query = query.filter(Dataset.name.like(name[:-1] + "%"))
-        else:
-            query = query.filter(Dataset.name == name)
-
-    if before is not None:
-        query = query.filter(Dataset.ctime <= before)
-
-    if after is not None:
-        query = query.filter(Dataset.ctime >= after)
-
-    if tags:
-        from .tag import Tag
-
-        for tag_name in tags:
-            query = query.filter(Dataset.tags.any(Tag.name == tag_name))
-
-    query = query.order_by(Dataset.ctime.desc())
+    query = _filter_datasets(query, name, tags, before, after, machine, sample)
+    query = query.order_by(Dataset.ctime.desc(), Dataset.id.desc())
     query = query.offset(offset).limit(limit)
 
     return query.all()
 
 
-def count_datasets(
+def count_datasets(  # pylint: disable=too-many-arguments
     session: Session,
     name: Optional[str] = None,
     tags: Optional[List[str]] = None,
     before: datetime | None = None,
     after: datetime | None = None,
+    *, machine: str | None = None, sample: str | None = None,
 ) -> int:
     """Count datasets matching filters.
 
@@ -195,9 +213,19 @@ def count_datasets(
     """
     query = session.query(Dataset)
 
+    return _filter_datasets(query, name, tags, before, after, machine, sample).count()
+
+
+def _filter_datasets(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    query, name, tags, before, after, machine, sample
+):
+    if machine is not None:
+        query = query.filter(Dataset.machine == machine)
+    if sample is not None:
+        query = query.filter(Dataset.sample == sample)
     if name is not None:
         if name.endswith("*"):
-            query = query.filter(Dataset.name.like(name[:-1] + "%"))
+            query = query.filter(Dataset.name.startswith(name[:-1], autoescape=True))
         else:
             query = query.filter(Dataset.name == name)
 
@@ -213,7 +241,7 @@ def count_datasets(
         for tag_name in tags:
             query = query.filter(Dataset.tags.any(Tag.name == tag_name))
 
-    return query.count()
+    return query
 
 
 def get_array(session: Session, dataset_id: int, name: str) -> Array | None:

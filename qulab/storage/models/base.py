@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
 Base = declarative_base()
@@ -9,6 +9,12 @@ Base = declarative_base()
 def utcnow() -> datetime:
     """Return timezone-aware UTC datetime."""
     return datetime.now(timezone.utc)
+
+
+def reserve_writer(session: Session) -> None:
+    """Reserve SQLite's writer slot before a read/modify/write in a fresh session."""
+    if session.get_bind().dialect.name == "sqlite":
+        session.execute(text("BEGIN IMMEDIATE"))
 
 
 class SessionManager:
@@ -47,4 +53,6 @@ class SessionManager:
 def update_mtime(mapper, connection, target):
     """Automatically update mtime before any update."""
     if hasattr(target, "mtime"):
-        target.mtime = utcnow()
+        changed = {attr.key for attr in inspect(target).attrs if attr.history.has_changes()}
+        if changed - {"atime"}:
+            target.mtime = utcnow()

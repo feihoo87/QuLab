@@ -101,15 +101,12 @@ def get_or_create_script(
     Returns:
         Script instance
     """
-    script_hash = compute_script_hash(code)
+    script_hash, size = save_script(code, base_path, language)
 
     # Try to find existing script
     script = session.query(Script).filter_by(script_hash=script_hash).first()
 
     if script is None:
-        # Save script to storage
-        _, size = save_script(code, base_path, language)
-
         # Create new script record
         script = Script(script_hash=script_hash, size=size, language=language, ref_count=0)
         session.add(script)

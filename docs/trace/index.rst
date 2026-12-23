@@ -80,25 +80,27 @@ matplotlib inline backend 在 ``post_execute`` 事件中调用 ``plt.close('all'
 事件类型
 --------
 
-+-----------------------+---------------------------------------------------+
-| 事件类型              | 说明                                              |
-+=======================+===================================================+
-| ``session_start``     | Kernel 启动，记录 Python 版本、主机名、notebook 路径 |
-+-----------------------+---------------------------------------------------+
-| ``session_end``       | 追踪关闭，记录总事件数                            |
-+-----------------------+---------------------------------------------------+
-| ``cell_execute_start``| Cell 开始执行，包含 cell_id、代码全文、diff       |
-+-----------------------+---------------------------------------------------+
-| ``cell_execute_end``  | Cell 执行完毕，包含耗时、成功/失败、MIME 类型      |
-+-----------------------+---------------------------------------------------+
-| ``cell_output``       | Cell 文本输出、stdout/stderr                       |
-+-----------------------+---------------------------------------------------+
-| ``cell_error``        | Cell 异常，ename/evalue/traceback                  |
-+-----------------------+---------------------------------------------------+
-| ``display_data``      | Display 输出：图像、HTML、富文本（含 inline 图像）  |
-+-----------------------+---------------------------------------------------+
-| ``notebook_save``     | Notebook 保存，含全部 cell 快照和变更 diff         |
-+-----------------------+---------------------------------------------------+
+.. list-table::
+   :header-rows: 1
+
+   * - 事件类型
+     - 说明
+   * - ``session_start``
+     - Kernel 启动，记录 Python 版本、主机名、notebook 路径
+   * - ``session_end``
+     - 追踪关闭，记录总事件数
+   * - ``cell_execute_start``
+     - Cell 开始执行，包含 cell_id、代码全文、diff
+   * - ``cell_execute_end``
+     - Cell 执行完毕，包含耗时、成功/失败、MIME 类型
+   * - ``cell_output``
+     - Cell 文本输出、stdout/stderr
+   * - ``cell_error``
+     - Cell 异常，ename/evalue/traceback
+   * - ``display_data``
+     - Display 输出的图像、HTML、富文本（含 inline 图像）
+   * - ``notebook_save``
+     - Notebook 保存，含全部 cell 快照和变更 diff
 
 所有执行相关事件包含 ``cell_id`` 字段（来自 Jupyter protocol 5.5+ 的 cell UUID），
 可直接对应 ``.ipynb`` 文件中的 cell。
@@ -137,19 +139,27 @@ matplotlib inline backend 在 ``post_execute`` 事件中调用 ``plt.close('all'
 服务端 API
 ----------
 
-+-------------------------------+------+-------------------------------------+
-| 端点                          | 方法 | 说明                                |
-+===============================+======+=====================================+
-| ``/api/v1/events``            | POST | 批量接收事件                        |
-+-------------------------------+------+-------------------------------------+
-| ``/api/v1/sessions``          | GET  | 查询 session 列表                   |
-+-------------------------------+------+-------------------------------------+
-| ``/api/v1/sessions/{id}/events``| GET| 查询某 session 的事件序列           |
-+-------------------------------+------+-------------------------------------+
-| ``/api/v1/export``            | GET  | 导出训练数据（JSONL 流式响应）      |
-+-------------------------------+------+-------------------------------------+
-| ``/api/v1/status``            | GET  | 服务状态/统计信息                   |
-+-------------------------------+------+-------------------------------------+
+.. list-table::
+   :header-rows: 1
+
+   * - 端点
+     - 方法
+     - 说明
+   * - ``/api/v1/events``
+     - POST
+     - 批量接收事件
+   * - ``/api/v1/sessions``
+     - GET
+     - 查询 session 列表
+   * - ``/api/v1/sessions/{id}/events``
+     - GET
+     - 查询某 session 的事件序列
+   * - ``/api/v1/export``
+     - GET
+     - 导出训练数据（JSONL 流式响应）
+   * - ``/api/v1/status``
+     - GET
+     - 服务状态/统计信息
 
 CLI 命令
 --------
@@ -181,13 +191,13 @@ CLI 命令
      "notebook_path": "Simulate/T1_measurement.ipynb",
      "events": [
        {"seq": 1, "type": "cell_execute_start",
-        "cell_id": "a1b2c3", "code": "scan = Scan(...)"},
+        "cell_id": "a1b2c3", "code": "plan = lab.prepare(request)"},
        {"seq": 2, "type": "cell_execute_end",
         "duration_ms": 30200, "success": true},
        {"seq": 3, "type": "display_data",
         "mime_bundle": {"image/png": "iVBOR...", "text/plain": "<Figure>"}},
        {"seq": 4, "type": "cell_execute_start",
-        "cell_id": "a1b2c3", "code": "scan = Scan(...)",
+        "cell_id": "a1b2c3", "code": "plan = lab.prepare(request)",
         "diff_ops": [{"op": "delete", "line": "f=4.5e9"},
                      {"op": "insert", "line": "f=5.0e9"}]},
        {"seq": 5, "type": "notebook_save",

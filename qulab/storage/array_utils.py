@@ -26,27 +26,26 @@ def detect_array_pattern(arr: np.ndarray) -> dict | None:
     """
     arr = np.asarray(arr)
 
-    if arr.size == 0:
+    if arr.size < 2 or arr.dtype.kind not in 'iuf' or not np.isfinite(arr).all():
         return None
 
     # Handle multi-dimensional arrays - flatten for pattern detection
     # but keep original shape in params for full storage
     flat_arr = arr.ravel()
 
-    # Detection requires at least 2 elements
-    if len(flat_arr) < 2:
-        return None
-
     # Detect full: constant array
-    if np.allclose(flat_arr, flat_arr[0], rtol=1e-10):
+    if np.all(flat_arr == flat_arr[0]):
         return {
             "type": "full",
             "params": {
                 "shape": list(arr.shape),
-                "fill_value": float(flat_arr[0]) if arr.size > 0 else 0.0,
+                "fill_value": float(flat_arr[0]),
                 "dtype": str(arr.dtype)
             }
         }
+
+    if arr.ndim != 1:
+        return None
 
     # Detect linspace: arithmetic sequence (evenly spaced)
     diff = np.diff(flat_arr)
@@ -96,6 +95,34 @@ def detect_array_pattern(arr: np.ndarray) -> dict | None:
             }
 
     # No pattern detected
+    return None
+
+
+def lossless_pattern(arr: np.ndarray) -> dict | None:
+    """Only compress if the exact coordinate bytes survive regeneration."""
+    # Pattern parameters use binary64. Keep wide integers out of floating casts.
+    if arr.dtype.kind in 'iu' and arr.size and (
+            int(arr.min()) < -(2**53) or int(arr.max()) > 2**53):
+        return None
+    with np.errstate(over='ignore', invalid='ignore', under='ignore'):
+        pattern = detect_array_pattern(arr)
+    if pattern is None:
+        return None
+    candidates = [pattern]
+    if pattern["type"] == "logspace":
+        # Reconstruct base-10 data without a lossy conversion through natural logs.
+        params = dict(pattern["params"], base=10.0,
+                      start=float(np.log10(arr[0])), stop=float(np.log10(arr[-1])))
+        candidates.append({"type": "logspace", "params": params})
+    for candidate in candidates:
+        try:
+            with np.errstate(over='raise', invalid='raise', under='ignore'):
+                rebuilt = generate_from_pattern(candidate)
+        except (FloatingPointError, OverflowError, ValueError):
+            continue
+        if (arr.dtype == rebuilt.dtype and arr.shape == rebuilt.shape
+                and arr.tobytes() == rebuilt.tobytes()):
+            return candidate
     return None
 
 

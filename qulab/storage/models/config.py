@@ -102,15 +102,12 @@ def get_or_create_config(session: Session, config_dict: dict, base_path) -> Conf
     Returns:
         Config instance
     """
-    config_hash = compute_config_hash(config_dict)
+    config_hash, size = save_config(config_dict, base_path)
 
     # Try to find existing config
     config = session.query(Config).filter_by(config_hash=config_hash).first()
 
     if config is None:
-        # Save config to storage
-        _, size = save_config(config_dict, base_path)
-
         # Create new config record
         config = Config(config_hash=config_hash, size=size, ref_count=0)
         session.add(config)
