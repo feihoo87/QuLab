@@ -332,28 +332,28 @@ class DeviceConfig(Inputs):
 
 def _virtual(_args):
     """Describe the installed virtual chassis provider without opening hardware."""
-    from qulab.device.loader import plugin
+    from qurpc.loader import plugin
 
     return {"manager": plugin("chassis", "virtual")("virtual", {}, Path.cwd()).describe()}
 
 
 def _device_check(args):
     """Validate configuration offline without binding a port or touching hardware."""
-    from qulab.device.service import check
+    from qurpc.service import check
 
     return check(args.config)
 
 
 def _device_status(args):
     """Read the live manager identity, reservation and recovery state."""
-    from qulab.device.service import query
+    from qurpc.service import query
 
     return query(args.config)
 
 
 def _device_inspect(args):
     """Inspect live topology, commands and incremental write permissions."""
-    from qulab.device.service import query
+    from qurpc.service import query
 
     return {"manager": query(args.config, detail=True)}
 

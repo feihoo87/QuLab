@@ -9,20 +9,20 @@
 独立运行设备服务
 ----------------
 
-``qulab-device`` 提供 ``qulab.device`` 和同名命令。Python 3.11 及以上仅需 NumPy、
-MessagePack 和 Click，3.10 另需 tomli。主控安装 QuLab 后会同时安装运行时。
+``qurpc`` 3.x 提供设备 API 和同名命令，主控也可通过 ``qulab.device`` 导入相同的类。
+Python 3.11 及以上仅需 NumPy、MessagePack 和 Click，3.10 另需 tomli。主控安装 QuLab 后会同时安装运行时。
 机箱接收已展开的批次，无需安装编译器或实验框架。驱动包通过
-``qulab.device.chassis`` 入口点提供工厂 ``factory(name, options, config_dir)``。
+``qurpc.chassis`` 入口点提供工厂 ``factory(name, options, config_dir)``。
 工厂只装配未打开的管理器，实际 I/O 留给 ``open()``。
 
-在同一父目录下检出两个仓库，从 QuLab 根目录可构建两个 wheel。
+在同一父目录下检出 qurpc 和 autolab，从该父目录可构建两个 wheel。
 机箱只需安装对应 wheel 和依赖。生产部署材料在 autolab 的
-``instruments/NS/qulab-device/``。
+``instruments/NS/qurpc/``。
 
 .. code-block:: bash
 
-   uv build --wheel qulab/device
-   uv build --wheel ../autolab/autolab_runtime/device_drivers
+   uv build --wheel qurpc
+   uv build --wheel autolab/autolab_runtime/device_drivers
 
 例如，安装这两个包后，把下面内容保存为 ``virtual.toml``。
 
@@ -38,11 +38,11 @@ MessagePack 和 Click，3.10 另需 tomli。主控安装 QuLab 后会同时安�
 
 .. code-block:: bash
 
-   qulab-device check --config virtual.toml
-   qulab-device serve --config virtual.toml
+   qurpc check --config virtual.toml
+   qurpc serve --config virtual.toml
    # 在另一个终端中执行
-   qulab-device status --config virtual.toml
-   qulab-device inspect --config virtual.toml
+   qurpc status --config virtual.toml
+   qurpc inspect --config virtual.toml
 
 命令标准输出为 JSON。服务占用端口并成功打开全部设备后才输出 ``ready``，
 收到 SIGTERM 或 SIGINT 后停止接收新会话，等待在途调用结束并逆序关闭。
@@ -55,7 +55,7 @@ MessagePack 和 Click，3.10 另需 tomli。主控安装 QuLab 后会同时安�
 设备入口与驱动加载
 ------------------
 
-Autolab 驱动统一继承 ``qulab.device.Driver``，用 ``Quantity`` 声明可读量、可写量和动作。
+Autolab 驱动统一继承 ``qurpc.Driver``，用 ``Quantity`` 声明可读量、可写量和动作。
 选择虚拟设备时，先确定测试需要验证什么。
 
 * ``FakeInstrument`` 用于测试通道、传输和归档。读 ``M1.Trace`` 或 ``M2.Trace`` 得到
@@ -66,7 +66,7 @@ Autolab 驱动统一继承 ``qulab.device.Driver``，用 ``Quantity`` 声明可�
 
 .. code-block:: python
 
-   from qulab.device import create_device
+   from qurpc import create_device
    from autolab_drivers.virtual import FakeInstrument, virtual_manager
 
    with create_device("FakeInstrument", seed=42) as scope:
@@ -79,8 +79,8 @@ Autolab 驱动统一继承 ``qulab.device.Driver``，用 ``Quantity`` 声明可�
 ``VisaDevice`` 通过相同的工厂或类构造，打开时才加载可选的 PyVISA。
 已有驱动如何迁移见下文。
 
-自定义驱动可通过 ``qulab.device.loader.path`` 登记可信的本地驱动目录。
-加载器按登记顺序查找同名 Python 文件，再查已安装的 ``qulab.device.drivers`` 入口点。选中文件后优先调用其
+自定义驱动可通过 ``qurpc.loader.path`` 登记可信的本地驱动目录。
+加载器按登记顺序查找同名 Python 文件，再查已安装的 ``qurpc.drivers`` 入口点。选中文件后优先调用其
 ``device`` 工厂，未定义工厂时调用 ``Device`` 类。加载或构造失败时原样抛出异常，
 避免误用同名设备。驱动模块在进程内复用，更新代码后应重启设备进程。
 
@@ -104,7 +104,7 @@ Autolab 驱动统一继承 ``qulab.device.Driver``，用 ``Quantity`` 声明可�
 .. code-block:: python
 
    from qlispc.commands import READ, WRITE
-   from qulab.device import DeviceManager, DeviceServer, RemoteDevices
+   from qurpc import DeviceManager, DeviceServer, RemoteDevices
    from autolab_drivers.virtual import FakeInstrument
 
    manager = DeviceManager("bench")
@@ -132,7 +132,7 @@ Autolab 驱动统一继承 ``qulab.device.Driver``，用 ``Quantity`` 声明可�
 
    from qlispc.commands import READ, WRITE
    from qulab.experiment import Archive, ConfigStore, DeviceBackend, Experiment, Lab, mean
-   from qulab.device import DeviceManager, DeviceServer, RemoteDevices
+   from qurpc import DeviceManager, DeviceServer, RemoteDevices
    from autolab_drivers.virtual import FakeInstrument
    from qulab.experiment import Axis
 
@@ -211,7 +211,7 @@ Autolab 驱动统一继承 ``qulab.device.Driver``，用 ``Quantity`` 声明可�
 声明式驱动
 ----------
 
-新驱动继承 ``qulab.device.Driver``。构造时给出 ``Quantity`` 声明，管理器据此生成地址和权限。
+新驱动继承 ``qurpc.Driver``。构造时给出 ``Quantity`` 声明，管理器据此生成地址和权限。
 整数通道 ``channels=(1, 3)`` 展开为 ``CH1.<name>`` 和 ``CH3.<name>``，
 命名通道 ``channels=("M1", "M2")`` 直接使用原名。省略通道时只生成设备级键。
 展开后重名的地址会在构造时被拒绝。
@@ -220,7 +220,7 @@ Autolab 驱动统一继承 ``qulab.device.Driver``，用 ``Quantity`` 声明可�
 
 .. code-block:: python
 
-   from qulab.device import Driver, Quantity
+   from qurpc import Driver, Quantity
 
    class Source(Driver):
        def __init__(self, transport):
@@ -275,7 +275,7 @@ Autolab 驱动统一继承 ``qulab.device.Driver``，用 ``Quantity`` 声明可�
 
 .. code-block:: python
 
-   from qulab.device import Access, FrozenWaveform
+   from qurpc import Access, FrozenWaveform
 
    access = Access(
        writes=("CH1.Waveform", "CH1.Gain", "CH1.StartCapture", "Mode"),

@@ -23,7 +23,7 @@ git clone https://github.com/feihoo87/QuLab.git
 Then dependencies and QuLab can be installed in this way:
 ```bash
 cd QuLab
-python -m pip install ./qulab/device -e .
+python -m pip install -e .
 ```
 
 ## Usage
@@ -50,14 +50,14 @@ simulation and operator-approved plans for supervised devices.
 ## Device services
 
 On an instrument host, install the standalone runtime with
-`python -m pip install qulab-device`. Chassis providers and drivers are separate distributions.
+`python -m pip install qurpc`. Chassis providers and drivers are separate distributions.
 The NS, virtual and VISA implementations live in the autolab project under
 `autolab_runtime/device_drivers` (`autolab-drivers`). A remote controller only
 needs QuLab. See the [service guide](docs/device/index.rst).
 
 ```bash
-qulab-device check --config chassis.toml
-qulab-device serve --config chassis.toml
+qurpc check --config chassis.toml
+qurpc serve --config chassis.toml
 # In another terminal on the controller
 qulab device status --config client.toml --json
 qulab device inspect --config client.toml --json
@@ -65,7 +65,8 @@ qulab device inspect --config client.toml --json
 
 ## Upgrading to QuLab 3.0
 
-The device stack now lives in [`qulab.device`](docs/device/index.rst).
+The [device API](docs/device/index.rst) is provided by [qurpc 3.x](https://github.com/feihoo87/qurpc).
+`qulab.device` re-exports the same classes for controller code. Install matching versions on all chassis.
 Import NS drivers from `autolab_drivers.ns` and `virtual_manager` from
 `autolab_drivers.virtual`. The short names `create_device("Virtual")` and
 `create_device("FakeInstrument")` work with the driver package installed. Both use `Driver` and `Quantity`,

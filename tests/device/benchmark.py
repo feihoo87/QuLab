@@ -8,6 +8,7 @@ import time
 import msgpack
 import numpy as np
 from qlispc.commands import READ, WRITE
+from qurpc import _wire
 
 from qulab.device import (
     Access,
@@ -15,7 +16,6 @@ from qulab.device import (
     DeviceServer,
     FrozenWaveform,
     RemoteDevices,
-    _wire,
 )
 
 

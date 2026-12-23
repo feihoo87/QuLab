@@ -76,7 +76,7 @@ def invoke(name, params):
 
 
 def _failure(exc):  # pylint: disable=too-many-return-statements
-    from qulab.device.loader import PluginError  # pylint: disable=import-outside-toplevel
+    from qurpc.loader import PluginError  # pylint: disable=import-outside-toplevel
 
     if isinstance(exc, (click.Abort, KeyboardInterrupt)):
         return "interrupted", "Interrupted", []

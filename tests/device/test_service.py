@@ -6,9 +6,10 @@ from unittest.mock import Mock
 import pytest
 from click.testing import CliRunner
 
+from qurpc import Access, DeviceManager, RemoteDevices, service
+from qurpc.cli import main
+
 from qulab.cli.commands import cli
-from qulab.device import Access, DeviceManager, RemoteDevices, service
-from qulab.device.cli import main
 
 
 def _config(tmp_path, host="127.0.0.1"):

@@ -22,7 +22,7 @@ QuLab 3.0 的接口变更
 
 * ``experiment`` 负责实验计划、逐点执行、任务排队和运行查询。固定网格扫描使用
   ``Experiment`` 的轴和参数绑定，详见 :doc:`experiment/index`。
-* ``device`` 负责设备声明、批次执行、远程连接和缓存。设备服务可单独安装 ``qulab-device``。
+* ``device`` 负责设备声明、批次执行、远程连接和缓存。设备服务可单独安装 ``qurpc``。
   主控端安装 ``QuLab`` 时会自动安装匹配的设备运行时。
   NS、虚拟设备和 VISA 驱动属于 autolab 的 ``autolab-drivers``。加载规则见 :doc:`device/index`。
 * ``storage`` 管理数据集、文档、附件和归档。远程客户端和服务端共用内部模块
@@ -54,13 +54,7 @@ QuLab 3.0 的接口变更
        data.py               RunData, FieldView
        exchange.py           实验包语义、导入导出
      device/
-       driver.py             Driver, Quantity
-       manager.py            Access, DeviceManager, Reply
-       loader.py             create_device
-       _cache.py             已确认写入和波形复用
-       remote.py             DeviceServer, RemoteDevices
-       _wire.py              QLD1 控制帧和数值缓冲区
-       service.py, cli.py    前台服务、配置检查和只读查询
+       __init__.py           复用独立 qurpc 运行时的公开接口
      storage/
        local.py              LocalStorage
        dataset.py            Dataset, Array
@@ -253,7 +247,7 @@ autolab 的驱动统一使用 ``Driver`` 和 ``Quantity``。命名和数字通�
 退役测试覆盖包发现、根包导出和命令直接调用。存储服务通过 ``qulab storage server``
 管理，Notebook 记录使用 ``qulab.trace``。此次清理未修改存储格式和设备指令协议。
 
-**P1 收敛设备与执行权。** ``qulab-device`` 提供通用执行器和驱动加载接口。
+**P1 收敛设备与执行权。** ``qurpc`` 提供通用执行器和驱动加载接口。
 具体设备实现与厂商后端由 autolab 分别交付。
 ``Lab`` 与机台托管进程共用逐点执行逻辑。虚拟 NS 回归已覆盖跨 Lab 与跨连接独占、
 排队取消和断线核查。两轮相同波形只有一次 DMA，仍有两次布防、触发与读取。

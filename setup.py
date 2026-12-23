@@ -27,5 +27,5 @@ def get_extensions():
     return extensions
 
 
-setup(packages=find_packages(exclude=['tests', 'tests.*', 'qulab.device', 'qulab.device.*']),
+setup(packages=find_packages(exclude=['tests', 'tests.*']),
       ext_modules=cythonize(get_extensions(), build_dir=f"build"))

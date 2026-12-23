@@ -32,7 +32,7 @@ jobs:
         python -m pip install --upgrade setuptools
         python -m pip install build pytest numpy coveralls cython httpx cryptography
         python setup.py build_ext --inplace
-        python -m pip install ./qulab/device .
+        python -m pip install .
     - name: Test with pytest
       run: |
         coverage run --source=qulab -m pytest --verbose tests/
@@ -50,27 +50,24 @@ jobs:
     - uses: actions/setup-python@v6
       with:
         python-version: '3.13'
-    - name: Build and check distributions
+    - name: Build and check distribution
       run: |
         python -m pip install build twine
         python -m build --sdist --wheel --outdir dist
-        python -m build --wheel --outdir "$PWD/dist" qulab/device
         python -m twine check dist/*
-    - name: Verify standalone device and controller installations
+    - name: Verify installed controller and device commands
       run: |
         python -m venv "$RUNNER_TEMP/device-env"
         bin="$RUNNER_TEMP/device-env/bin"
-        "$bin/python" -m pip install dist/qulab_device-*.whl
-        (cd "$RUNNER_TEMP" && "$bin/qulab-device" --help)
         "$bin/python" -m pip install dist/qulab-*.whl
         "$bin/python" -m pip check
+        (cd "$RUNNER_TEMP" && "$bin/qurpc" --help)
         (cd "$RUNNER_TEMP" && "$bin/qulab" schema device.status)
-    - name: Publish device runtime before QuLab
+    - name: Publish QuLab
       if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || github.event_name == 'release' }}
       env:
         TWINE_USERNAME: __token__
         TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
       run: |
         test -f "dist/qulab-${GITHUB_REF_NAME#v}-py3-none-any.whl"
-        python -m twine upload --skip-existing dist/qulab_device-*.whl
         python -m twine upload --skip-existing dist/qulab-*.whl dist/qulab-*.tar.gz

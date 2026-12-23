@@ -2,7 +2,7 @@ NS 机箱与离线虚拟设备
 ======================
 
 本页示例需要 autolab 的 ``autolab-drivers`` 包。机箱部署示例和 systemd 模板见
-``instruments/NS/qulab-device/``。启动方式见 :doc:`index`。
+``instruments/NS/qurpc/``。启动方式见 :doc:`index`。
 
 ``MCI`` 负责 NS 业务板，``QSync`` 负责同步和触发，同一机箱的驱动共享一个后端。
 ``VirtualNSBackend`` 在内存中执行板卡操作。``NSBackend`` 在机箱侧打开设备时按需导入
@@ -16,7 +16,7 @@ NS 机箱与离线虚拟设备
 
 >>> import numpy as np
 >>> from qlispc.commands import READ, TRIG, WRITE
->>> from qulab.device import DeviceManager, FrozenWaveform, create_device
+>>> from qurpc import DeviceManager, FrozenWaveform, create_device
 >>> manager = DeviceManager("loopback")
 >>> device = create_device("Virtual")
 >>> manager.register("v", device)
@@ -101,7 +101,7 @@ NS 机箱与离线虚拟设备
 
 .. code-block:: python
 
-   from qulab.device import DeviceManager
+   from qurpc import DeviceManager
    from autolab_drivers.ns import NSBackend, MCI, QSync
 
    def make_chassis(name, boards, clock_slots, clock_parameters):
@@ -139,7 +139,7 @@ NS 机箱与离线虚拟设备
 多机箱共用一个主触发器
 ----------------------
 
-主控与每台机箱安装匹配的 ``qulab-device`` 和 ``autolab-drivers``，最低版本 0.1.1。
+主控与每台机箱安装匹配的 ``qurpc`` 3.x 和 ``autolab-drivers`` 0.2.0。
 主控另需 QuLab 与 qlispc。每台服务的 ``[chassis.clock]`` 指定
 ``role = "master"`` 或 ``role = "follower"``，并在 parameters 中明确给出
 ``RefClock`` 和 ``TrigFrom``。主机箱的 TrigFrom 为 0，从机箱为 1。
@@ -155,7 +155,7 @@ NS 机箱与离线虚拟设备
 
 客户端文件沿用单机的双向 TLS 配置。建立连接时核对唯一主机箱、机箱身份和角色，
 拒绝混接虚拟和真实机箱。源代码与双机箱演示见 autolab 的
-``instruments/NS/qulab-device/cluster/``。
+``instruments/NS/qurpc/cluster/``。
 
 .. code-block:: python
 

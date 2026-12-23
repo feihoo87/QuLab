@@ -52,7 +52,10 @@ def test_exports_have_no_dangling_aliases():
     assert retired.isdisjoint(dir(qulab))
     for name in retired:
         assert not hasattr(qulab, name)
-    assert qulab.device.DeviceManager.__module__ == "qulab.device.manager"
+    import qurpc  # pylint: disable=import-outside-toplevel
+
+    for name in qulab.device.__all__:
+        assert getattr(qulab.device, name) is getattr(qurpc, name)
     assert qulab.experiment.TaskQueue and qulab.storage.LocalStorage
 
 

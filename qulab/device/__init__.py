@@ -1,11 +1,22 @@
-"""Local drivers and explicit batch execution over persistent device sessions."""
+"""Public QuLab device API, implemented by the standalone qurpc runtime."""
 
-from ._cache import FrozenWaveform
-from .driver import Driver, Quantity
-from .group import DeviceGroup, Phase
-from .loader import create_device
-from .manager import Access, DeviceManager, ExecutionUnknown, InvalidBatch, Reply
-from .remote import BufferRef, DeviceServer, RemoteDevices, Transfer
+from qurpc import (
+    Access,
+    BufferRef,
+    DeviceGroup,
+    DeviceManager,
+    DeviceServer,
+    Driver,
+    ExecutionUnknown,
+    FrozenWaveform,
+    InvalidBatch,
+    Phase,
+    Quantity,
+    RemoteDevices,
+    Reply,
+    Transfer,
+    create_device,
+)
 
 __all__ = [
     "create_device",

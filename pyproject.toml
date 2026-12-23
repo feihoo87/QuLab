@@ -28,7 +28,7 @@ classifiers = [
 ]
 requires-python = ">= 3.10"
 dependencies = [
-    "qulab-device>=0.1.1,<0.2",
+    "qurpc>=3.0.0,<4",
     "click>=7.1.2",
     "dill>=0.3.6",
     "ipython>=7.4.0",
@@ -84,6 +84,3 @@ dev = [
     "pylint[spelling]>=4.0.5",
     "pytest>=9.0.2",
 ]
-
-[tool.uv.sources]
-qulab-device = { path = "qulab/device" }

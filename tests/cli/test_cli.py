@@ -341,6 +341,7 @@ def test_cold_discovery(command):
         "qulab.scan",
         "qulab.visualization",
         "qulab.device",
+        "qurpc",
         "qulab.sys",
         "qulab.experiment",
         "qulab.storage",

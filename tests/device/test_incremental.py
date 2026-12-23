@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 from qlispc.commands import READ, SYNC, TRIG, WRITE
+from qurpc import _cache
 
 from qulab.experiment import Archive, Axis, ConfigStore, DeviceBackend, Experiment, Lab, record
 from qulab.device import (
@@ -13,7 +14,6 @@ from qulab.device import (
     FrozenWaveform,
     InvalidBatch,
     RemoteDevices,
-    _cache,
 )
 
 

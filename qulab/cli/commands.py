@@ -73,7 +73,7 @@ def _human(name):
             )
         )
     if name == "device":
-        from qulab.device.cli import serve_command
+        from qurpc.cli import serve_command
 
         group.add_command(serve_command)
     return group
