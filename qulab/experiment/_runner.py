@@ -7,8 +7,11 @@ from concurrent.futures import Future, TimeoutError as WaitTimeout
 from contextlib import nullcontext
 from threading import Lock, Thread
 from time import monotonic
+from typing import NamedTuple
 from uuid import uuid4
 from weakref import WeakValueDictionary
+
+from qulab.device import ExecutionUnknown
 
 from .backend import AttemptKey, Rejected
 from .tasks import TaskQueue, Ticket
@@ -65,6 +68,12 @@ class RunHandle:
             self._future.set_exception(exc)
 
 
+class _Outcome(NamedTuple):
+    execution: str
+    storage: str = "sealed"
+    error: str | None = None
+
+
 class Job:  # pylint: disable=too-few-public-methods
     """Every execution path uses the same preflight, cancellation and evidence rules."""
 
@@ -81,33 +90,46 @@ class Job:  # pylint: disable=too-few-public-methods
         reserve = getattr(self.backend, "reserve", None)
         try:
             with reserve(uid) if reserve else nullcontext():
-                try:
-                    self.lab.check_plan(self.plan)
-                    self._scan(uid)
-                except Exception as exc:  # pylint: disable=broad-exception-caught
-                    self.archive.finish(uid, "failed", error=str(exc))
+                self._reserved(uid)
         except Exception as exc:  # pylint: disable=broad-exception-caught
             # Losing the release reply cannot change a durably published outcome.
             if self.archive.inspect(uid)["execution"] == "running":
                 self.archive.finish(uid, "failed", error=str(exc))
 
+    def _reserved(self, uid):
+        # Publish exactly once, after cleanup and before releasing the run lease.
+        scan = getattr(self.backend, "scan_scope", None)
+        outcome = _Outcome("failed")
+        try:
+            self.lab.check_plan(self.plan)
+            with scan() if scan else nullcontext():
+                outcome = self._scan(uid)
+        except ExecutionUnknown as exc:
+            error = f"{outcome.error}. {exc}" if outcome.error else str(exc)
+            self.archive.finish(uid, "unknown", outcome.storage, error)
+            # Let the reservation quarantine the device/session on uncertain cleanup.
+            raise
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            outcome = _Outcome("failed", error=str(exc))
+        self.archive.finish(uid, *outcome)
+
     def _scan(self, uid):
         for step in self.plan:
             if self.include is not None and not self.include(step.point):
                 if not self.archive.start(AttemptKey(uid, step.point.step_id, 0), skipped=True):
-                    self.archive.finish(uid, "canceled")
-                    return
-            elif not self._point(uid, step):
-                return
-        self.archive.finish(uid, "completed")
+                    return _Outcome("canceled")
+            else:
+                outcome = self._point(uid, step)
+                if outcome is not None:
+                    return outcome
+        return _Outcome("completed")
 
     def _point(self, uid, step):
         attempt = 0
         while True:
             key = AttemptKey(uid, step.point.step_id, attempt)
             if not self.archive.start(key):
-                self.archive.finish(uid, "canceled")
-                return False
+                return _Outcome("canceled")
             try:
                 result = self.backend.execute(step, key=key)
             except Rejected as exc:
@@ -115,26 +137,22 @@ class Job:  # pylint: disable=too-few-public-methods
                 if attempt < self.retries:
                     attempt += 1
                     continue
-                self.archive.finish(uid, "failed", error=str(exc))
-                return False
+                return _Outcome("failed", error=str(exc))
             except Exception as exc:  # pylint: disable=broad-exception-caught
                 self.archive.fail(key, "unknown", exc)
-                self.archive.finish(uid, "unknown", error=str(exc))
-                return False
+                return _Outcome("unknown", error=str(exc))
             try:
                 if result.key != key:
                     raise ValueError("Result identity mismatch")
                 result.validate(step.experiment)
             except (TypeError, ValueError, KeyError, AttributeError) as exc:
                 self.archive.fail(key, "failed", exc)
-                self.archive.finish(uid, "failed", error=str(exc))
-                return False
+                return _Outcome("failed", error=str(exc))
             try:
                 self.archive.commit(result)
             except Exception as exc:  # pylint: disable=broad-exception-caught
-                self.archive.finish(uid, "acquired", "failed", str(exc))
-                return False
-            return True
+                return _Outcome("acquired", "failed", str(exc))
+            return None
 
 
 _LANES = WeakValueDictionary()

@@ -15,6 +15,7 @@ from qurpc import (
     RemoteDevices,
     Reply,
     Transfer,
+    WaveformBlock,
     create_device,
 )
 
@@ -30,6 +31,7 @@ __all__ = [
     "InvalidBatch",
     "Reply",
     "FrozenWaveform",
+    "WaveformBlock",
     "BufferRef",
     "DeviceServer",
     "RemoteDevices",

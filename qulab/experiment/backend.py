@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Mapping, NamedTuple, Protocol
@@ -12,6 +13,7 @@ from qlispc.commands import READ
 
 from qulab.device import ExecutionUnknown, InvalidBatch
 
+from ._waveforms import ScanOutputs
 from .model import PreparedStep, canonical, frozen, plain, readonly
 
 
@@ -175,6 +177,7 @@ class DeviceBackend:
         self.target = f"device/{devices.name}/{version}" + ("/sum" if reduce_shots else "")
         self.programs = MappingProxyType(dict(programs))
         self.decode = decode
+        self._outputs = None
 
     @property
     def resource_id(self):
@@ -185,10 +188,35 @@ class DeviceBackend:
         """Claim the complete sequence including all retries and final publication."""
         return self.devices.reserve(run_id)
 
+    @contextmanager
+    def scan_scope(self):
+        """Bound waveform state to one scan, inside the manager reservation."""
+        outputs = ScanOutputs(self.devices)
+        self._outputs = outputs
+        try:
+            yield
+        finally:
+            self._outputs = None
+            try:
+                outputs.clear()
+            except Exception as exc:
+                raise ExecutionUnknown(f"Waveform cleanup unconfirmed: {exc}") from exc
+
     def check(self, exp):
         """Look up a registered builder without invoking it or contacting hardware."""
         if not callable(self.programs.get(exp.program)):
             raise ValueError(f"Unsupported device program {exp.program}")
+
+    def _dispatch(self, commands, uid, reduced):
+        point = self._outputs.point(commands) if self._outputs else nullcontext((commands, []))
+        try:
+            with point as (batch, zeroed):
+                reply = self.devices.execute(batch, request_id=uid, sum_shots=reduced)
+                if reply.request_id != uid:
+                    raise ExecutionUnknown("Unconfirmed attempt identity")
+        except InvalidBatch as exc:
+            raise Rejected(str(exc)) from exc
+        return reply, zeroed
 
     def execute(self, step, *, key):
         """Forward attempt identity. A driver error or lost reply cannot be retried."""
@@ -203,12 +231,7 @@ class DeviceBackend:
             raw = {o.source for o in exp.outputs.values() if o.collect not in ("mean", "sum")}
             reduced = {o.source: exp.shots for o in exp.outputs.values() if o.source not in raw}
         uid = f"{key.run_id}:{key.step_id}:{key.attempt}"
-        try:
-            reply = self.devices.execute(commands, request_id=uid, sum_shots=reduced)
-        except InvalidBatch as exc:
-            raise Rejected(str(exc)) from exc
-        if reply.request_id != uid:
-            raise RuntimeError("Unconfirmed attempt identity")
+        reply, zeroed = self._dispatch(commands, uid, reduced)
         try:
             data = reply.values if self.decode is None else self.decode(step, reply.values)
             fields = _fields(exp, data, reduced)
@@ -220,6 +243,7 @@ class DeviceBackend:
             "request_id": uid,
             "commands": reply.commands,
             "elapsed_ns": reply.elapsed_ns,
+            "zeroed_waveforms": zeroed,
             "skipped_writes": list(reply.skipped_writes),
             "waveform_hits": reply.waveform_hits,
             "reused_writes": reply.reused_writes,

@@ -63,6 +63,15 @@ qulab device status --config client.toml --json
 qulab device inspect --config client.toml --json
 ```
 
+## QuLab 3.1
+
+Device scans zero omitted waveform channels before acquisition and clear all
+writable waveforms before returning the device reservation. For NS systems,
+install qurpc 3.1 on both ends and autolab-drivers 0.3 on each chassis.
+Controllers can pass real waveforms directly or freeze a fixed pulse once with
+`qulab.device.WaveformBlock.capture(pulse)`. See the [device guide](docs/device/index.rst)
+for sampling, caching, and recovery.
+
 ## Upgrading to QuLab 3.0
 
 The [device API](docs/device/index.rst) is provided by [qurpc 3.x](https://github.com/feihoo87/qurpc).
