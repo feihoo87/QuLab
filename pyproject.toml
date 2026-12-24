@@ -74,6 +74,9 @@ content-type = "text/markdown"
 license-files = ["LICENSE"]
 include-package-data = true
 
+[tool.setuptools.package-data]
+"qulab.config" = ["static/*.html", "static/*.css", "static/*.js"]
+
 [tool.setuptools.dynamic]
 version = {attr = "qulab.version.__version__"}
 

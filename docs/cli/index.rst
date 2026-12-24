@@ -39,6 +39,12 @@ QuLab 命令行与 Agent 接口
    * - ``read``
      - ``device.check``、``device.status``、``device.inspect``
      - 验证设备服务配置，或读取运行中服务的状态和设备能力。
+   * - ``read``
+     - ``config.list``、``config.get``、``config.run``、``config.history``、``config.diff``
+     - 查询配置版本、已归档参数或更改记录。
+   * - ``write_config``
+     - ``config.init``、``config.commit``、``config.publish``、``config.rollback``、``config.fork``、``config.merge``
+     - 创建配置树或追加版本。冲突返回退出码 4。并发协议和图形编辑器见 :doc:`../config/index`。
    * - ``enqueue``
      - ``tasks.submit``
      - 异步提交模拟或已批准的机台任务。设备执行器可以据此触发采集。

@@ -75,13 +75,13 @@ QuLab 3.0 的接口变更
 
 .. code-block:: text
 
-   workflow ────────► experiment ──────► config
+   workflow ────────► experiment ──────► config ───► storage
        │                  │
        │                  ├── Archive ─────────► storage
        │                  └── DeviceBackend ───► device
        └── 校准报告 ───────────────────────────► storage.Document
 
-   CLI 和用户程序负责装配。storage、device、config 三者互不导入。
+   CLI 和用户程序负责装配。配置历史与实验归档共享 LocalStorage。
 
 ``experiment.model`` 和 ``experiment.plan`` 只依赖配置和数值类型。只有设备适配器依赖设备包。
 ``device`` 使用已解析的 qlispc 指令，设备服务不接收实验脚本、配置仓库或分析函数。
@@ -121,8 +121,8 @@ QuLab 3.0 的接口变更
 配置与计划
 ~~~~~~~~~~
 
-``ConfigStore`` 当前是进程内实现。保留默认内存模式。需要多人共享时增加持久化实现，
-按机台和配置作用域保存版本，使用同一个 ``expected_revision`` 冲突检查。
+``ConfigStore(data)`` 提供进程内配置。``ConfigStore.create`` 和 ``ConfigStore.open``
+按名字管理持久配置，用 ``expected_revision`` 检测跨进程写入冲突。详见 :doc:`config/index`。
 一次计划冻结参数、配置内容、目标、后端版本和程序版本。预览不接触硬件。
 编译器按当前点的快照产生指令，版本或配置变化必须显式重建计划。
 上层分析只产生配置变更建议，应用时记下来源 Run 和预期版本，重放不会再次写回。

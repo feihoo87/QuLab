@@ -10,6 +10,7 @@ from ..version import __version__
 
 
 _GROUPS = {
+    "config": "Inspect, edit, compare and restore versioned calibration parameters.",
     "tasks": "Submit, inspect, wait for or cancel scheduled runs and inspect resources.",
     "runs": "Browse recorded runs, inspect attempts and export fields.",
     "sim": "Preview and run offline simulation requests.",
@@ -72,6 +73,10 @@ def _human(name):
                 callback=_callback(operation, spec["properties"]),
             )
         )
+    if name == "config":
+        from .config_ops import gui_command
+
+        group.add_command(gui_command)
     if name == "device":
         from qurpc.cli import serve_command
 
@@ -165,6 +170,10 @@ class _Root(click.Group):
         argv = list(sys.argv[1:] if args is None else args)
         original = super().main
         command = argv[0] if argv else ""
+        if argv[:2] == ["config", "gui"] and "--json" not in argv:
+            return original(
+                args=argv, prog_name=prog_name, standalone_mode=standalone_mode, **kwargs
+            )
         if argv[:3] == ["--json", "device", "serve"]:
             argv.pop(0)
         if argv[:2] == ["device", "serve"]:
@@ -190,6 +199,8 @@ class _Root(click.Group):
             argv = ["schema"]
 
         def invoke():
+            if argv[:2] == ["config", "gui"]:
+                raise click.UsageError("config gui is interactive. Omit --json.")
             # Resolve only commands that implement the structured response protocol.
             if argv[0] not in _PUBLIC or {"--help", "--version", "--json"}.intersection(argv):
                 raise click.UsageError("Use qulab schema to discover structured commands.")
@@ -206,7 +217,7 @@ class _Root(click.Group):
 @click.group(cls=_Root)
 @click.version_option(__version__, prog_name="qulab")
 @click.option(
-    "--json", is_flag=True, help="Use structured output for tasks, runs, sim and device."
+    "--json", is_flag=True, help="Use structured output for config, tasks, runs, sim and device."
 )
 def cli(**_kwargs):
     """Inspect experiments and operate QuLab. Start with qulab schema for automation."""

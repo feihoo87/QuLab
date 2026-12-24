@@ -40,6 +40,8 @@ class Lab:
         if (
             plan.target != self.backend.target
             or head.revision != plan.snapshot.revision
+            or head.source != plan.snapshot.source
+            or head.schema != plan.snapshot.schema
             or canonical(plain(head.data)) != canonical(plain(plan.snapshot.data))
         ):
             raise ValueError("CONFIG_OR_TARGET_CONFLICT")

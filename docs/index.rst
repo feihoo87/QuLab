@@ -13,6 +13,7 @@ Welcome to QuLab's documentation!
    introduction
    architecture
    cli/index
+   config/index
    source/modules
    visualization/index
    fit/index

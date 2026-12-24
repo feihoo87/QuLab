@@ -2,47 +2,25 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from math import prod
-from threading import RLock
 from types import MappingProxyType
 
 import numpy as np
 
 
-def canonical(data):
-    """Canonical JSON for finite configuration values and versioned descriptions."""
-    return json.dumps(data, allow_nan=False, sort_keys=True, separators=(",", ":"))
-
-
-def identity(data):
-    """Stable identity independent of dictionary insertion order."""
-    return hashlib.sha256(canonical(data).encode()).hexdigest()
-
-
-def plain(value):
-    """Detach JSON-like data, rejecting lossy key conversion."""
-    if isinstance(value, Mapping):
-        if any(not isinstance(key, str) or not key for key in value):
-            raise ValueError("Expected nonempty string keys")
-        return {k: plain(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [plain(v) for v in value]
-    if isinstance(value, np.generic):
-        return value.item()
-    return value
-
-
-def frozen(value):
-    """Recursively freeze validated JSON data."""
-    if isinstance(value, Mapping):
-        return MappingProxyType({k: frozen(v) for k, v in value.items()})
-    if isinstance(value, (list, tuple)):
-        return tuple(frozen(v) for v in value)
-    return value
+from qulab.config.model import (
+    ConfigRef,
+    ConfigSnapshot,
+    ConfigStore as ConfigStore,
+    DELETE as DELETE,
+    canonical as canonical,
+    identity,
+    plain,
+    frozen,
+    is_integer,
+)
 
 
 def readonly(values):
@@ -53,103 +31,10 @@ def readonly(values):
     return np.frombuffer(arr.tobytes(), dtype=arr.dtype).reshape(arr.shape)
 
 
-def is_integer(value):
-    """JSON integer, excluding booleans."""
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
 def _name(name):
     if not isinstance(name, str) or not name.strip():
         raise ValueError("Names must be nonempty strings")
     return name
-
-
-DELETE = object()
-
-
-@dataclass(frozen=True)
-class ConfigSnapshot:
-    """Immutable nested JSON tree with explicit dot-path overrides."""
-
-    data: Mapping
-    revision: int = 0
-
-    def __post_init__(self):
-        if not is_integer(self.revision) or self.revision < 0:
-            raise ValueError("Invalid config revision")
-        tree = plain(self.data)
-        if not isinstance(tree, dict):
-            raise TypeError("Configuration must be a mapping")
-        canonical(tree)
-        object.__setattr__(self, "data", frozen(tree))
-
-    def require(self, path):
-        """Read an existing path, including a legitimate null value."""
-        node = self.data
-        for part in path.split("."):
-            if not isinstance(node, Mapping) or part not in node:
-                raise KeyError(path)
-            node = node[part]
-        return node
-
-    def query(self, path, default=None):
-        """Read a path or return a caller-provided default."""
-        try:
-            return self.require(path)
-        except KeyError:
-            return default
-
-    def overlay(self, patch):
-        """Replace whole leaves, copying only changed paths for each point."""
-        if not patch:
-            return self
-
-        def apply(node, keys, value):
-            if not isinstance(node, Mapping):
-                raise ValueError(f"Cannot descend into a scalar at {path}")
-            branch = dict(node)
-            head, *tail = keys
-            if tail:
-                branch[head] = apply(branch.get(head, {}), tail, value)
-            elif value is DELETE:
-                del branch[head]
-            else:
-                value = plain(value)
-                canonical(value)
-                branch[head] = frozen(value)
-            return MappingProxyType(branch)
-
-        data = self.data
-        for path, value in patch.items():
-            keys = _name(path).split(".")
-            if "" in keys or any(".".join(keys[:i]) in patch for i in range(1, len(keys))):
-                raise ValueError(f"Ambiguous patch path {path}")
-            data = apply(data, keys, value)
-        result = object.__new__(ConfigSnapshot)
-        object.__setattr__(result, "data", data)
-        object.__setattr__(result, "revision", self.revision)
-        return result
-
-
-class ConfigStore:
-    """In-memory head with optimistic concurrency control."""
-
-    def __init__(self, data):
-        self._head = ConfigSnapshot(data)
-        self._lock = RLock()
-
-    def snapshot(self):
-        """Return the current immutable head."""
-        with self._lock:
-            return self._head
-
-    def commit(self, patch, *, expected_revision):
-        """Publish the complete patch or reject a stale writer."""
-        with self._lock:
-            if self._head.revision != expected_revision:
-                raise ValueError("CONFIG_CONFLICT")
-            self._head = replace(self._head.overlay(patch), revision=expected_revision + 1)
-            return self._head
 
 
 @dataclass(frozen=True, eq=False)
@@ -165,9 +50,7 @@ class Axis:
         _name(self.name)
         if values.ndim != 1 or not values.size:
             raise ValueError(f"Invalid axis {self.name}")
-        if values.dtype.kind == "c" or (
-            values.dtype.kind != "U" and not np.isfinite(values).all()
-        ):
+        if values.dtype.kind == "c" or (values.dtype.kind != "U" and not np.isfinite(values).all()):
             raise ValueError(f"Nonfinite axis {self.name}")
         _name(self.unit)
         object.__setattr__(self, "values", values)
@@ -353,6 +236,8 @@ class ExecutionPlan:
             "target": self.target,
             "request": plain(self.request),
             "config": plain(self.snapshot.data),
+            **({"config_source": asdict(self.snapshot.source)} if self.snapshot.source else {}),
+            **({"config_schema": self.snapshot.schema.describe()} if self.snapshot.schema else {}),
             "revision": self.snapshot.revision,
             "name": exp.name,
             "program": exp.program,
@@ -393,7 +278,12 @@ class ExecutionPlan:
         )
         return cls(
             exp,
-            ConfigSnapshot(data["config"], data["revision"]),
+            ConfigSnapshot(
+                data["config"],
+                data["revision"],
+                ConfigRef(**data["config_source"]) if "config_source" in data else None,
+                data.get("config_schema"),
+            ),
             data["target"],
             data["request"],
         )

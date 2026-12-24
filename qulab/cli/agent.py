@@ -85,6 +85,19 @@ def _failure(exc):  # pylint: disable=too-many-return-statements
         return "invalid_input", "Request validation failed", details
     if isinstance(exc, (KeyError, FileNotFoundError, PluginError)):
         return "not_found", str(exc), []
+    from qulab.config import ConfigConflict  # pylint: disable=import-outside-toplevel
+
+    if isinstance(exc, ConfigConflict):
+        details = [
+            {
+                "loc": ["expected_revision"],
+                "msg": str(exc),
+                "expected": exc.expected,
+                "current": exc.actual,
+                "paths": exc.paths,
+            }
+        ]
+        return "conflict", str(exc), details
     if isinstance(exc, (Conflict, FileExistsError)) or str(exc).startswith(
         (
             "TASK_CONFLICT:",

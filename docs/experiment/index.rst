@@ -115,7 +115,7 @@ Python 端的对应入口为 ``lab.prepare(parse_request(payload))``，
 - ``Experiment`` 声明轴、按维名绑定的列、固定参数和结果。最右维最快，零个扫描轴时执行一个点。
   采样轴 shot 位于扫描维和读出等点内维之间。record、mean、total 可共享一次原始采集。
 - ``ConfigSnapshot`` 按照基线、固定 overrides、逐点 bindings 的顺序整值替换。主配置只由
-  ``config.commit(patch, expected_revision=...)`` 显式改变。原型的主配置保存在进程内。
+  ``config.commit(patch, expected_revision=...)`` 显式改变。示例使用进程内配置，持久配置与校准发布见 :doc:`../config/index`。
 - ``ExecutionPlan`` 只按需展开点。计划 ID 包括请求、展开后的表、配置、程序名和目标版本。
   更新模拟程序或分析逻辑时须主动更新版本，框架不会自动识别所有 Python 依赖变化。
 - ``Backend.check`` 做静态能力校验。``execute(step, key=...)`` 交付带尝试身份的

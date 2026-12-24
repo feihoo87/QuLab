@@ -14,6 +14,7 @@ from pydantic import Field
 
 from ._schema import Inputs, Operation, Root, Run, Text
 from .tasks import TASKS
+from .config_ops import CONFIG
 
 
 Label = str | int | float | bool
@@ -399,6 +400,7 @@ def _simulate(args):
 
 OPERATIONS = {
     **TASKS,
+    **CONFIG,
     "runs.list": Operation(Search, _list, "read", ("items", "next_offset")),
     "runs.show": Operation(Run, _show, "read", ("run", "dataset_id", "plan")),
     "runs.step": Operation(Step, _step, "read", ("run_id", "step", "attempts", "config")),

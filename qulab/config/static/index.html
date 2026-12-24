@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QuLab · 参数管理</title>
+<link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script>
+</head>
+<body>
+<header><div class="brand"><svg viewBox="0 0 40 40" width="33" height="33" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true"><circle cx="19" cy="19" r="14"/><path d="M5 20h6l4-7 6 13 4-7h8M26 28l9 9"/></svg>QuLab</div>
+<span class="sep"></span><strong id="title">实验配置</strong><span class="badge" id="rev"></span>
+<span id="status" role="status"></span><button id="refresh">刷新</button>
+<button id="review" class="primary" disabled>检查更改</button></header>
+<div id="notice" hidden role="alert"></div>
+<div class="layout">
+<nav><label for="search">配置树</label><input id="search" placeholder="搜索名称或路径  /" type="search">
+<div id="tree"></div></nav>
+<main>
+<div class="toolbar"><div><small id="breadcrumb"></small><h1 id="section">全部参数</h1></div>
+<button id="add">＋ 新增参数</button></div>
+<div class="tabs"><button class="current" id="params">参数列表</button>
+<button id="log">版本历史</button><span id="count"></span></div>
+<div id="list"></div>
+</main>
+<aside>
+<div class="toolbar"><strong id="label">参数详情</strong><button id="back" class="link" hidden>返回</button></div>
+<div id="detail"></div>
+</aside></div>
+<dialog id="dialog">
+<form id="approval"><div class="toolbar"><h2 id="caption">检查更改</h2>
+<button type="button" id="cancel" class="link">关闭 ×</button></div>
+<p id="base"></p><div id="changes"></div>
+<div class="row"><label>修改人<input name="author" autocomplete="off" required maxlength="120"></label>
+<label>来源 Run ID（可选）<input name="source_run" autocomplete="off"></label></div>
+<label>修改原因<input name="reason" autocomplete="off" required maxlength="500" placeholder="记录变更依据"></label>
+<div id="error" role="alert"></div>
+<div class="toolbar"><label id="rebase"><input type="checkbox" name="rebase">仅合并无冲突路径</label>
+<button type="submit" id="confirm" class="primary">提交新版本</button></div>
+</form></dialog>
+</body></html>
