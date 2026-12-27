@@ -14,6 +14,7 @@ Welcome to QuLab's documentation!
    architecture
    cli/index
    config/index
+   calibration/index
    source/modules
    visualization/index
    fit/index
